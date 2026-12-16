@@ -126,6 +126,7 @@ impl Look {
         let reveal = s("reveal");
         let reveal = if reveal.is_empty() && plain { "fade" } else { &reveal };
         crate::gfx::set_reveal(crate::gfx::Reveal::from_id(reveal), v.get("revealGrain").and_then(|x| x.as_i64()).unwrap_or(1) as i32);
+        crate::ui_icons::set(&s("uiIcons"));
         let palette = s("palette");
         let accent = parse_hex(&s("accent")).unwrap_or_else(|| match PRESETS.iter().find(|p| p.id == palette) {
             Some(p) => p.accent,

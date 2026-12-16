@@ -154,6 +154,7 @@ impl App {
                     "widget_contrast" => s.widget_contrast = !s.widget_contrast,
                     "blur_shell" => s.blur_shell = !s.blur_shell,
                     "blur_term" => s.blur_term = !s.blur_term,
+                    "clock_twelve_hour" => s.clock_twelve_hour = !s.clock_twelve_hour,
                     "clock_seconds" => s.clock_seconds = !s.clock_seconds,
                     "tray_pixel" => s.tray_pixel = !s.tray_pixel,
                     "bat_hide_full" => s.bat_hide_full = !s.bat_hide_full,
@@ -221,6 +222,11 @@ impl App {
                 let Some(name) = self.st.sets.as_ref().and_then(|x| x.icons.get(*i)).map(|c| c.name.clone()) else { return true };
                 s.icon_theme = name;
                 self.icons_apply();
+            }
+            Act::SUiIconSet(i) => {
+                let Some(name) = self.st.sets.as_ref().and_then(|x| x.ui_icons.get(*i)).map(|c| c.name.clone()) else { return true };
+                s.ui_icons = name;
+                self.ui_icons_apply();
             }
             Act::SCursorSet(i) => {
                 let Some(name) = self.st.sets.as_ref().and_then(|x| x.cursors.get(*i)).map(|c| c.name.clone()) else { return true };
@@ -432,6 +438,8 @@ impl App {
                     self.dirty(&SKind::Modal);
                 }
                 "set_add" => self.sets_add(),
+                "ui_set_add" => self.ui_sets_add(),
+                "ui_set_open" => self.ui_sets_open(),
                 "cursor_size" => {
                     s.cursor_size = match s.cursor_size {
                         24 => 32,
@@ -581,7 +589,7 @@ impl App {
                     s.bar_left.push(m.clone());
                 } else {
                     // справа — перед настройками и питанием
-                    let at = s.bar_right.iter().position(|x| x == "settings" || x == "power").unwrap_or(s.bar_right.len());
+                    let at = s.bar_right.iter().position(|x| (m == "drawer" && x == "clock") || x == "settings" || x == "power").unwrap_or(s.bar_right.len());
                     s.bar_right.insert(at, m.clone());
                 }
                 self.settings_changed();

@@ -328,6 +328,7 @@ pub fn settings_set_f32(s: &mut Settings, key: &str, v: f32) {
         "greet_dim" => s.greet_dim = ((v * 20.0).round() / 20.0).clamp(0.2, 0.9),
         "greet_off" => s.greet_off = v.round() as u32,
         "curtain_cell" => s.curtain_cell = ((v / 4.0).round() * 4.0) as i32,
+        "titlebar_delay" => s.titlebar_delay = ((v * 2.0).round() / 2.0).clamp(0.0, 5.0),
         _ => {}
     }
 }
@@ -353,6 +354,7 @@ pub fn settings_get_f32(s: &Settings, key: &str) -> f32 {
         "greet_dim" => s.greet_dim,
         "greet_off" => s.greet_off as f32,
         "curtain_cell" => s.curtain_cell as f32,
+        "titlebar_delay" => s.titlebar_delay,
         _ => 0.0,
     }
 }

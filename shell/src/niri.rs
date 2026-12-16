@@ -248,9 +248,17 @@ impl Niri {
                     }
                     return;
                 }
-                while let Ok(mut a) = rx.recv() {
-                    // перетаскивание окна: сдвиги, набежавшие за время запроса, — одним запросом
-                    let mut later = None;
+                let mut conn = IpcConn::new();
+                let mut pending: Option<Value> = None;
+                loop {
+                    let mut a = match pending.take() {
+                        Some(v) => v,
+                        None => match rx.recv() {
+                            Ok(v) => v,
+                            Err(_) => break,
+                        },
+                    };
+                    // перетаскивание окна: сдвиги, набежавшие за время запроса, суммируем, затем режем на шаги <= 9 px
                     while let Ok(b) = rx.try_recv() {
                         match (a.get("MoveFloatingWindow"), b.get("MoveFloatingWindow")) {
                             (Some(x), Some(y)) if x["id"] == y["id"] && x["x"].get("AdjustFixed").is_some() && y["x"].get("AdjustFixed").is_some() => {
@@ -260,19 +268,14 @@ impl Niri {
                                 a = json!({"MoveFloatingWindow": {"id": id, "x": {"AdjustFixed": nx}, "y": {"AdjustFixed": ny}}});
                             }
                             _ => {
-                                later = Some(b);
+                                pending = Some(b);
                                 break;
                             }
                         }
                     }
-                    let r = request(&json!({ "Action": a }));
-                    if let Some(Value::Object(m)) = r {
-                        if let Some(e) = m.get("Err") {
-                            eprintln!("niri: {a} → {e}");
-                        }
-                    }
-                    if let Some(b) = later {
-                        let _ = request(&json!({ "Action": b }));
+                    let steps = expand_action(a);
+                    for chunk in steps.chunks(16) {
+                        conn.send_batch(chunk);
                     }
                 }
             })
@@ -324,6 +327,9 @@ impl Niri {
     }
     pub fn is_min(&self, w: &Win) -> bool {
         self.hidden.contains(&w.id)
+    }
+    pub(crate) fn can_stack(&self, w: &Win) -> bool {
+        !w.floating && !w.fullscreen && !self.is_min(w)
     }
     pub fn kb_short(&self) -> String {
         let n = self.kb_names.get(self.kb_idx).map(|s| s.to_lowercase()).unwrap_or_default();
@@ -460,7 +466,7 @@ impl Niri {
         self.stacking = on;
         let _ = std::fs::write(crate::config::state_dir().join("stacking"), if on { "1\n" } else { "0\n" });
         if on {
-            let ids: Vec<u64> = self.wins.iter().filter(|w| !w.floating && !self.is_min(w)).map(|w| w.id).collect();
+            let ids: Vec<u64> = self.wins.iter().filter(|w| self.can_stack(w)).map(|w| w.id).collect();
             for id in ids {
                 self.floated_by_us.push(id);
                 self.act(json!({"ToggleWindowFloating": {"id": id}}));
@@ -528,10 +534,12 @@ impl Niri {
                 }
                 if !known {
                     out.push(Ev::NewWindow(w.id));
-                    // сток в режиме «стол»: новые окна тоже плавающие
-                    if self.stacking && !w.floating {
+                    // в режиме «стол»: новые обычные окна открываются развёрнутыми
+                    // (сначала плавающими, чтобы снятие максимума возвращало окно в плавающее)
+                    if self.stacking && self.can_stack(&w) {
                         self.floated_by_us.push(w.id);
                         self.act(json!({"ToggleWindowFloating": {"id": w.id}}));
+                        self.act(json!({"MaximizeWindowToEdges": {"id": w.id}}));
                     }
                 }
                 if let Some(x) = self.wins.iter_mut().find(|x| x.id == w.id) {
@@ -670,4 +678,158 @@ fn ours(pid: u32) -> bool {
         p = pp;
     }
     false
+}
+
+/// niri's FloatingSpace::move_and_animate starts/restarts a spring animation whenever
+/// diff.x^2 + diff.y^2 > 100.0 (ANIMATION_THRESHOLD_SQ = 10*10), causing the window body to
+/// lag behind yami-title (which tracks non-animated logical_pos). Splitting larger deltas into
+/// <= 9 px sub-steps keeps every step <= 81 < 100 so niri moves the window immediately in lockstep.
+const MAX_MOVE_STEP: f64 = 9.0;
+
+fn move_substeps(dx: f64, dy: f64) -> Vec<(f64, f64)> {
+    let dist = dx.hypot(dy);
+    if dist == 0.0 || !dist.is_finite() {
+        return vec![];
+    }
+    if dist <= MAX_MOVE_STEP {
+        return vec![(dx, dy)];
+    }
+    let n = (dist / MAX_MOVE_STEP).ceil() as usize;
+    let mut out = Vec::with_capacity(n);
+    let (mut rem_x, mut rem_y) = (dx, dy);
+    for i in 0..n {
+        let (sx, sy) = if i + 1 == n {
+            (rem_x, rem_y)
+        } else {
+            let left = (n - i) as f64;
+            (rem_x / left, rem_y / left)
+        };
+        rem_x -= sx;
+        rem_y -= sy;
+        out.push((sx, sy));
+    }
+    out
+}
+
+fn expand_action(a: Value) -> Vec<Value> {
+    if let Some(m) = a.get("MoveFloatingWindow") {
+        if let (Some(dx), Some(dy)) = (m["x"]["AdjustFixed"].as_f64(), m["y"]["AdjustFixed"].as_f64()) {
+            let id = &m["id"];
+            return move_substeps(dx, dy)
+                .into_iter()
+                .map(|(sx, sy)| json!({"MoveFloatingWindow": {"id": id, "x": {"AdjustFixed": sx}, "y": {"AdjustFixed": sy}}}))
+                .collect();
+        }
+    }
+    vec![a]
+}
+
+struct IpcConn {
+    pair: Option<(UnixStream, BufReader<UnixStream>)>,
+}
+
+impl IpcConn {
+    fn new() -> Self {
+        Self { pair: None }
+    }
+
+    fn connect(&mut self) -> Option<&mut (UnixStream, BufReader<UnixStream>)> {
+        if self.pair.is_none() {
+            let path = socket()?;
+            let w = UnixStream::connect(path).ok()?;
+            let _ = w.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = w.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let r = w.try_clone().ok()?;
+            self.pair = Some((w, BufReader::new(r)));
+        }
+        self.pair.as_mut()
+    }
+
+    fn send_batch(&mut self, actions: &[Value]) {
+        if actions.is_empty() {
+            return;
+        }
+        let mut payload = String::new();
+        for a in actions {
+            payload.push_str(&json!({ "Action": a }).to_string());
+            payload.push('\n');
+        }
+        for attempt in 0..2 {
+            let Some((w, r)) = self.connect() else { return };
+            if w.write_all(payload.as_bytes()).is_err() {
+                self.pair = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return;
+            }
+            let mut raw = Vec::new();
+            for (idx, a) in actions.iter().enumerate() {
+                raw.clear();
+                match r.read_until(b'\n', &mut raw) {
+                    Ok(0) => {
+                        self.pair = None;
+                        if idx == 0 && attempt == 0 {
+                            break;
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        self.pair = None;
+                        return;
+                    }
+                    Ok(_) => {
+                        let parsed = serde_json::from_slice::<Value>(&raw).or_else(|_| serde_json::from_str::<Value>(&String::from_utf8_lossy(&raw)));
+                        if let Ok(Value::Object(m)) = parsed {
+                            if let Some(e) = m.get("Err") {
+                                eprintln!("niri: {a} → {e}");
+                            }
+                        }
+                    }
+                }
+            }
+            if self.pair.is_some() {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_places_a_normal_window_once_and_leaves_fullscreen_alone() {
+        let (tx, rx) = mpsc::channel();
+        let mut n = Niri { stacking: true, comp: crate::comp::Comp::Niri, tx: Some(tx), ..Default::default() };
+        let ev = |window: Value| json!({"WindowOpenedOrChanged": {"window": window}});
+        n.handle(ev(json!({"id": 10})));
+        n.handle(ev(json!({"id": 10, "is_focused": true})));
+        n.handle(ev(json!({"id": 11, "is_fullscreen": true})));
+        n.handle(ev(json!({"id": 12, "is_floating": true})));
+        n.handle(ev(json!({"id": 13, "is_minimized": true})));
+        assert_eq!(n.floated_by_us, [10]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [
+            json!({"ToggleWindowFloating": {"id": 10}}),
+            json!({"MaximizeWindowToEdges": {"id": 10}}),
+        ]);
+    }
+
+    #[test]
+    fn move_substeps_stay_under_niri_animation_threshold() {
+        assert!(move_substeps(0.0, 0.0).is_empty());
+        for &(dx, dy) in &[(5.0, -3.0), (9.0, 0.0), (10.0, 0.0), (85.0, -60.0), (-320.0, 215.0)] {
+            let steps = move_substeps(dx, dy);
+            assert!(!steps.is_empty());
+            let (mut sx_sum, mut sy_sum) = (0.0, 0.0);
+            for (sx, sy) in &steps {
+                assert!(sx * sx + sy * sy < 100.0, "step ({sx}, {sy}) exceeds niri 10px animation threshold");
+                sx_sum += sx;
+                sy_sum += sy;
+            }
+            assert!((sx_sum - dx).abs() < 1e-9);
+            assert!((sy_sum - dy).abs() < 1e-9);
+        }
+    }
 }

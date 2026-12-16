@@ -6,6 +6,54 @@ pub use yami_px::ui::{Cur, Field, Tone};
 pub type Ui<'a, 'b> = yami_px::ui::Ui<'a, 'b, Act>;
 pub type Zone = yami_px::ui::Zone<Act>;
 
+// Theme.red is the actual accent, including custom colors. Only saturated
+// reds within 15 degrees of pure red need the contrasting yellow warning.
+pub(crate) fn volume_warning(volume: f64, muted: bool, t: &crate::theme::Theme) -> Option<crate::gfx::C> {
+    if muted || (volume * 100.0).round() <= 100.0 {
+        return None;
+    }
+    let (r, g, b) = t.red.rgbf();
+    let chroma = r - g.min(b);
+    let red_accent = r > g.max(b) && chroma >= 0.4 * r && 4.0 * (g - b).abs() <= chroma;
+    Some(crate::gfx::C::hex(match (red_accent, t.light) {
+        (true, false) => 0xffdf35,
+        (true, true) => 0x866900,
+        (false, false) => 0xff5353,
+        (false, true) => 0xbd2028,
+    }))
+}
+
+pub(crate) fn output_slider(ui: &mut Ui, r: crate::gfx::R, a: &crate::audio::AudioState, segments: i32) {
+    let saved = ui.t;
+    if let Some(warning) = volume_warning(a.volume, a.muted, &saved) {
+        ui.t.red = warning;
+        ui.t.ember = warning;
+    }
+    let v = if a.muted { "тишина".to_string() } else { format!("{:.0}%", a.volume * 100.0) };
+    ui.slider(r, "громкость", crate::audio::output_fraction(a.volume), &v, segments, Act::VolSlider);
+    ui.t = saved;
+}
+
+#[test]
+fn boost_warning_uses_yellow_only_with_red_accents() {
+    use crate::{gfx::C, theme::{Theme, PRESETS}};
+    for light in [true, false] {
+        let theme = |color| Theme::new(color, 1.0, 1.0, 0.0, 1.0, light);
+        let yellow = C::hex(if light { 0x866900 } else { 0xffdf35 });
+        let red = C::hex(if light { 0xbd2028 } else { 0xff5353 });
+        for preset in PRESETS {
+            let t = theme(preset.accent);
+            assert_eq!(volume_warning(1.0, false, &t), None);
+            assert_eq!(volume_warning(1.5, true, &t), None);
+            let expected = if preset.id == "blood" { yellow } else { red };
+            assert_eq!(volume_warning(1.01, false, &t), Some(expected), "{}", preset.id);
+        }
+        assert_eq!(volume_warning(1.5, false, &theme(0xff0000)), Some(yellow));
+        assert_eq!(volume_warning(1.5, false, &theme(0xff8000)), Some(red));
+        assert_eq!(volume_warning(1.5, false, &theme(0x888888)), Some(red));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     /// глушит клики (фон панели)
@@ -26,6 +74,8 @@ pub enum Act {
     // лаунчер
     LRun(usize),
     LTab(bool),
+    LauncherKeyboard,
+    LauncherClear,
     LPin(usize),
     LDel(usize),
     LWipe,
@@ -51,6 +101,7 @@ pub enum Act {
     WLeave(u8),
     /// настройки → вид: набор значков / курсоров по номеру карточки (iconsets.rs)
     SIconSet(usize),
+    SUiIconSet(usize),
     SCursorSet(usize),
     /// колесо над содержимым вкладки и над списком вкладок
     SScroll,
@@ -122,6 +173,7 @@ pub enum Act {
     CtlBright,
     /// пустое место бара: ПКМ — панель управления
     BarBg,
+    ToggleBarDrawer,
     /// запереть экран сейчас (плитка панели)
     LockNow,
     /// настройки → бар: плитка панели управления вкл-выкл
@@ -227,6 +279,9 @@ pub enum Act {
     DockTrash,
     DockPin(String, i32),
     LockField,
+    LockOskToggle,
+    LockKey(char),
+    LockSpecial(u8),
     Prof(String),
     Disp(&'static str),
     DispSel(usize),
@@ -241,8 +296,12 @@ pub enum Act {
 }
 
 impl Act {
+    pub(crate) fn is_output_volume(&self) -> bool {
+        matches!(self, Act::Popup("sound" | "media") | Act::VolSlider | Act::VolMute | Act::CtlVol)
+    }
+
     pub fn is_drag(&self) -> bool {
-        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::Bright(_) | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_))
+        matches!(self, Act::SSlider(..) | Act::VolSlider | Act::CtlVol | Act::CtlBright | Act::Bright(_) | Act::MicSlider | Act::AppVol(_) | Act::MediaSeek | Act::TDrag(_) | Act::TSize(_) | Act::MDrag | Act::WDrag(_) | Act::DispDrag(_) | Act::SModDrag(..) | Act::SModNew(_) | Act::LRun(_))
     }
 }
 

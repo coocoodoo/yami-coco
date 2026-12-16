@@ -15,7 +15,9 @@ pub enum MAct {
     Tray(String, String, i32),
     Widget(u32, &'static str, String),
     WidgetDel(u32),
-    Dock(&'static str, &'static str),
+    Dock(String, &'static str),
+    DockPin(String),
+    LauncherRun(usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -197,7 +199,9 @@ impl App {
                 }
                 self.settings_changed();
             }
-            MAct::Dock(id, op) => self.dock_op(id, op),
+            MAct::Dock(id, op) => self.dock_op(&id, op),
+            MAct::DockPin(id) => self.toggle_dock_pin(&id),
+            MAct::LauncherRun(i) => self.launcher_run(i),
             MAct::WidgetDel(id) => {
                 self.st.set.widgets.retain(|w| w.id != id);
                 self.settings_changed();
@@ -271,7 +275,15 @@ impl App {
         match op {
             "minimize" => n.toggle_minimize(id),
             "maximize" => {
-                if n.win(id).map(|w| w.floating).unwrap_or(false) {
+                let win = n.win(id);
+                if n.stacking {
+                    if win.is_some_and(|w| !w.floating) {
+                        // В режиме «стол» снятие максимума одним действием переводит окно обратно в плавающее
+                        n.act(json!({"ToggleWindowFloating": {"id": id}}));
+                    } else {
+                        n.act(json!({"MaximizeWindowToEdges": {"id": id}}));
+                    }
+                } else if win.is_some_and(|w| w.floating) {
                     n.act(json!({"MaximizeWindowToEdges": {"id": id}}));
                 } else {
                     n.act(json!({"FocusWindow": {"id": id}}));

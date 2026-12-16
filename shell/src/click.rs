@@ -42,6 +42,10 @@ impl App {
             self.close_menu();
             return;
         }
+        if kind == Some(SKind::Modal) && self.st.modal == Some(Modal::Launcher) && self.st.menu.is_some() {
+            self.close_menu();
+            return;
+        }
         if self.settings_click(&a) {
             return;
         }
@@ -132,12 +136,23 @@ impl App {
             // ── лаунчер и питание ───────────────────────────────────────────
             Act::LRun(i) => {
                 if button == RMB {
-                    self.launcher_pin(i);
+                    self.launcher_menu(i, sid, zone);
                 } else {
                     self.launcher_run(i);
                 }
             }
-            Act::LTab(clip) => self.toggle_modal(Modal::Launcher, clip),
+            Act::LTab(clip) => {
+                if self.st.launcher.clip != clip {
+                    self.toggle_modal(Modal::Launcher, clip);
+                }
+            }
+            Act::LauncherKeyboard => self.launcher_keyboard_toggle(),
+            Act::LauncherClear => {
+                self.st.launcher.confirm_wipe = None;
+                self.st.launcher.field.clear();
+                self.launcher_typed();
+                self.dirty(&SKind::Modal);
+            }
             Act::LPin(i) => self.launcher_pin(i),
             Act::LDel(i) => self.launcher_del(i),
             Act::LWipe => self.launcher_wipe(),
@@ -152,6 +167,15 @@ impl App {
             Act::VolSlider | Act::MicSlider | Act::AppVol(_) | Act::CtlVol | Act::CtlBright | Act::Bright(_) => {}
             Act::CtlPage(k) => self.control_page(k),
             Act::CtlBack => self.control_back(),
+            Act::ToggleBarDrawer => {
+                if button == LMB {
+                    self.close_popup();
+                    self.close_menu();
+                    self.st.toggle_bar_drawer();
+                    self.dirty(&SKind::Bar);
+                }
+                return;
+            }
             Act::BarBg => match button {
                 RMB => {
                     // у бокового бара панель встаёт напротив щелчка, а не у начала бара
@@ -303,7 +327,14 @@ impl App {
                 }
             }
             Act::EditDone => self.set_editing(false),
-            Act::LockField => {}
+            Act::LockField => {
+                if !self.st.lock_osk {
+                    self.lock_osk_toggle();
+                }
+            }
+            Act::LockOskToggle => self.lock_osk_toggle(),
+            Act::LockKey(c) => self.lock_osk_char(c),
+            Act::LockSpecial(op) => self.lock_osk_special(op),
             Act::Prof(p) => self.prof_set(p),
             Act::Disp(_) | Act::DispSel(_) | Act::DispDrag(_) => self.disp_click(&a),
             _ => {}
@@ -314,10 +345,8 @@ impl App {
     pub fn on_wheel(&mut self, a: Act, d: i32) {
         let up = d < 0;
         match a {
-            Act::Popup("sound" | "media") | Act::VolSlider | Act::VolMute => audio::step_volume(if up { 1 } else { -1 }),
+            a if a.is_output_volume() => audio::step_volume(-d),
             Act::WallPick(_) | Act::WallsScroll => self.walls_scroll(if up { -1 } else { 1 }),
-            // ползунки панели управления: шаг 5 %
-            Act::CtlVol => audio::step_volume(if up { 1 } else { -1 }),
             // яркость: колёсико над модулем бара, ползунками панели и всплывашки — шаг 5 %
             Act::CtlBright | Act::Popup("bright") => self.bright_cmd(if up { "up" } else { "down" }),
             Act::Bright(-1) => {
@@ -350,12 +379,14 @@ impl App {
                 self.st.cal_month += if up { -1 } else { 1 };
                 self.dirty(&SKind::Popup);
             }
-            Act::LRun(_) => {
-                let n = self.st.launcher.items.len();
+            Act::LRun(_) | Act::LPin(_) | Act::LDel(_) => {
+                let l = &mut self.st.launcher;
+                let n = l.items.len();
                 if n > 0 {
-                    let c = self.st.launcher.cur as i32 + if up { -1 } else { 1 };
-                    self.st.launcher.cur = c.clamp(0, n as i32 - 1) as usize;
-                    self.st.launcher.keep_visible();
+                    let step = if up { -1 } else { 1 };
+                    l.scroll = l.scroll.saturating_add_signed(step).min(n.saturating_sub(l.rows()));
+                    l.cur = l.cur.saturating_add_signed(step).min(n - 1);
+                    l.keep_visible();
                     self.dirty(&SKind::Modal);
                 }
             }

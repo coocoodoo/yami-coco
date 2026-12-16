@@ -15,8 +15,7 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
 
     // главный ползунок вывода
     ui.button(R::new(b.x, y + 18, 28, 22), "", if a.muted { "mute" } else { "speaker" }, Tone::Ghost, a.muted, true, Act::VolMute);
-    let v = if a.muted { "тишина".to_string() } else { format!("{:.0}%", a.volume * 100.0) };
-    ui.slider(R::new(b.x + 36, y, b.w - 36, 40), "громкость", a.volume.min(1.0) as f32, &v, 24, Act::VolSlider);
+    crate::ui::output_slider(ui, R::new(b.x + 36, y, b.w - 36, 40), a, 30);
     y += 50;
 
     // список устройств вывода
@@ -33,7 +32,8 @@ pub fn tab(ui: &mut Ui, st: &State, b: R) {
             let name = audio::label(&st.set, d);
             let pct = if d.muted { crate::i18n::tr("тишина").to_string() } else { format!("{:.0}%", d.vol * 100.0) };
             ui.text_in(PX, R::new(r.x + 24, r.y, r.w - 110, r.h), &name, if on { t.on_accent } else { t.text });
-            ui.text_right(PX, R::new(r.x, r.y, r.w - 10, r.h), &pct, if on { t.on_accent.fade(0.8) } else { t.text_faint });
+            let warning = crate::ui::volume_warning(d.vol, d.muted, &t);
+            ui.text_right(PX, R::new(r.x, r.y, r.w - 10, r.h), &pct, warning.unwrap_or(if on { t.on_accent.fade(0.8) } else { t.text_faint }));
             y += 36;
         }
         y += 4;

@@ -228,20 +228,73 @@ pub fn recorders_now(tx: Sender<Msg>) {
     });
 }
 
-static SET: OnceLock<mpsc::Sender<Vec<String>>> = OnceLock::new();
+pub const OUTPUT_MAX: f64 = 1.5;
+
+pub fn output_fraction(volume: f64) -> f32 {
+    (volume / OUTPUT_MAX).clamp(0.0, 1.0) as f32
+}
+
+pub fn slider_volume(fraction: f32) -> f64 {
+    (fraction.clamp(0.0, 1.0) as f64 * OUTPUT_MAX * 100.0).round() / 100.0
+}
+
+fn output_percent(volume: f64) -> String {
+    format!("{}%", (volume.clamp(0.0, OUTPUT_MAX) * 100.0).round())
+}
+
+enum MixerCommand {
+    Pactl(Vec<String>),
+    OutputSteps(i32),
+}
+
+impl MixerCommand {
+    fn merge(&mut self, next: &Self) -> bool {
+        match (self, next) {
+            // Keep reversals in order. A held stick at the ceiling must not
+            // build up a backlog that delays the next downward step.
+            (Self::OutputSteps(a), Self::OutputSteps(b)) if a.signum() == b.signum() => {
+                *a = a.saturating_add(*b).clamp(-30, 30);
+                true
+            }
+            (Self::Pactl(a), Self::Pactl(b)) if a.first() == b.first() && a.get(1) == b.get(1)
+                && matches!(a.first().map(String::as_str), Some("set-sink-volume" | "set-source-volume" | "set-sink-input-volume")) => {
+                a.clone_from(b);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn execute(&self) {
+        match self {
+            Self::Pactl(args) => { let _ = pactl().args(args).status(); }
+            Self::OutputSteps(steps) => {
+                // WirePlumber applies the ceiling to the actual volume at execution
+                // time. The UI's subscription can lag behind a fast stick movement.
+                let delta = format!("{}%{}", steps.unsigned_abs() * 5, if *steps > 0 { "+" } else { "-" });
+                let _ = Command::new("wpctl").env("LC_ALL", "C")
+                    .args(["set-volume", "-l", &OUTPUT_MAX.to_string(), "@DEFAULT_AUDIO_SINK@", &delta]).status();
+            }
+        }
+    }
+}
+
+static SET: OnceLock<mpsc::Sender<MixerCommand>> = OnceLock::new();
 
 /// команды pactl по очереди, подряд идущие одинаковые — схлопываются (ползунок)
 fn run_pactl(args: Vec<String>) {
     if let Some(tx) = SET.get() {
-        let _ = tx.send(args);
+        let _ = tx.send(MixerCommand::Pactl(args));
     }
 }
 
 pub fn set_volume(v: f64) {
-    run_pactl(vec!["set-sink-volume".into(), "@DEFAULT_SINK@".into(), format!("{}%", (v.clamp(0.0, 1.5) * 100.0).round())]);
+    run_pactl(vec!["set-sink-volume".into(), "@DEFAULT_SINK@".into(), output_percent(v)]);
 }
 pub fn step_volume(d: i32) {
-    run_pactl(vec!["set-sink-volume".into(), "@DEFAULT_SINK@".into(), format!("{}5%", if d > 0 { "+" } else { "-" })]);
+    if let Some(tx) = SET.get().filter(|_| d != 0) {
+        let _ = tx.send(MixerCommand::OutputSteps(d.clamp(-30, 30)));
+    }
 }
 pub fn toggle_mute() {
     run_pactl(vec!["set-sink-mute".into(), "@DEFAULT_SINK@".into(), "toggle".into()]);
@@ -272,23 +325,17 @@ pub fn set_source(name: &str) {
 }
 
 pub fn spawn(tx: Sender<Msg>) {
-    let (stx, srx) = mpsc::channel::<Vec<String>>();
+    let (stx, srx) = mpsc::channel::<MixerCommand>();
     let _ = SET.set(stx);
     std::thread::spawn(move || {
-        // склеивать можно только абсолютные команды ползунка (без +/- и не toggle),
-        // иначе пропадают шаги громкости или инвертируется mute
-        let coalescable = |cmd: &[String]| {
-            matches!(cmd.first().map(String::as_str), Some("set-sink-volume" | "set-source-volume" | "set-sink-input-volume"))
-                && cmd.get(2).is_some_and(|v| !v.starts_with('+') && !v.starts_with('-'))
-        };
         while let Ok(mut a) = srx.recv() {
             while let Ok(b) = srx.try_recv() {
-                if !(coalescable(&a) && coalescable(&b) && b.first() == a.first() && b.get(1) == a.get(1)) {
-                    let _ = Command::new("pactl").args(&a).status();
+                if !a.merge(&b) {
+                    a.execute();
+                    a = b;
                 }
-                a = b;
             }
-            let _ = Command::new("pactl").args(&a).status();
+            a.execute();
         }
     });
     let tx2 = tx.clone();
@@ -505,6 +552,31 @@ fn viz_thread(tx: Sender<Msg>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn output_sliders_share_the_same_cap_and_scale() {
+        use super::*;
+        for (fraction, pct) in [(-0.1, "0%"), (0.0, "0%"), (2.0 / 3.0, "100%"), (1.0, "150%"), (1.2, "150%")] {
+            assert_eq!(output_percent(slider_volume(fraction)), pct);
+        }
+        assert_eq!(output_percent(5.0), "150%");
+        for pct in 0..=150 {
+            let v = pct as f64 / 100.0;
+            assert_eq!(slider_volume(output_fraction(v)), v);
+        }
+    }
+
+    #[test]
+    fn held_stick_preserves_direction_changes_and_mute() {
+        use super::MixerCommand::*;
+        let mut up = OutputSteps(1);
+        for _ in 0..200 { assert!(up.merge(&OutputSteps(1))); }
+        assert!(matches!(up, OutputSteps(30)));
+        assert!(!up.merge(&OutputSteps(-1)));
+        let mut mute = Pactl(vec!["set-sink-mute".into(), "@DEFAULT_SINK@".into(), "toggle".into()]);
+        assert!(!mute.merge(&up));
+        assert!(!up.merge(&mute));
+    }
+
     /// наушники не воткнуты — выбирать не из чего; воткнуты — оба разъёма; выбранный виден всегда
     #[test]
     fn ports_you_can_pick() {

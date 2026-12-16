@@ -285,6 +285,7 @@ fn tab_bar_look(ui: &mut Ui, st: &State, b: R, tw: i32) {
     y += 6;
     // переключатели — в три столбца, они короче
     let toggles: [(&str, bool, &'static str); 8] = [
+        ("12-часовой формат", s.clock_twelve_hour, "clock_twelve_hour"),
         ("часы с секундами", s.clock_seconds, "clock_seconds"),
         ("дата в часах", s.clock_date, "clock_date"),
         ("трей клетками", s.tray_pixel, "tray_pixel"),
@@ -293,7 +294,6 @@ fn tab_bar_look(ui: &mut Ui, st: &State, b: R, tw: i32) {
         ("приватность: микрофон", s.privacy_mic, "privacy_mic"),
         ("камера", s.privacy_cam, "privacy_cam"),
         ("показ экрана", s.privacy_screen, "privacy_screen"),
-        ("", false, ""),
     ];
     for (j, (label, on, k)) in toggles.into_iter().enumerate() {
         if !k.is_empty() {

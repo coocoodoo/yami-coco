@@ -180,7 +180,7 @@ pub fn msg_ok(cmd: &str) -> bool {
     match head {
         // лаунчер с набранным текстом: любые слова
         "launcher" => true,
-        "clipboard" | "power" | "lock" | "bar" | "stacking" | "minimize" | "restore" | "edit" | "reload" | "quit" | "ping" | "restart" | "profile" | "night" | "walls" | "cast-hide" | "control" => one(&mut w),
+        "clipboard" | "power" | "lock" | "lock-osk" | "lock-osk-off" | "bar" | "stacking" | "minimize" | "restore" | "edit" | "reload" | "quit" | "ping" | "restart" | "profile" | "night" | "walls" | "cast-hide" | "control" => one(&mut w),
         // яркость: up, down, +N, -N, N (проценты, «%» можно)
         "bright" => w.next().is_some_and(|a| matches!(a, "up" | "down") || a.trim_end_matches('%').trim_start_matches(['+', '-']).parse::<u32>().is_ok_and(|n| n <= 100)) && one(&mut w),
         "settings" => w.next().is_none_or(|t| crate::settings::find(t).is_some()) && one(&mut w),

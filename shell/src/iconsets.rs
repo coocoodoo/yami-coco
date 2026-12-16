@@ -29,6 +29,7 @@ pub struct Card {
 #[derive(Default)]
 pub struct Sets {
     pub icons: Vec<Card>,
+    pub ui_icons: Vec<Card>,
     pub cursors: Vec<Card>,
 }
 
@@ -101,6 +102,9 @@ const SAMPLES: &[&[&str]] = &[
     &["preferences-system", "preferences-desktop", "systemsettings", "org.gnome.Settings"],
 ];
 
+/// значки интерфейса для превью набора UI-иконок
+const UI_SAMPLES: &[&str] = &["wifi", "speaker", "cpu", "ram", "gear", "power"];
+
 /// превью всех наборов (в нити): значки — в виде из настроек, курсоры — стрелка ≤ 32 px
 pub fn build(ramp: [u32; 5], pixel: bool, tint: bool) -> Sets {
     let all = installed();
@@ -112,10 +116,15 @@ pub fn build(ramp: [u32; 5], pixel: bool, tint: bool) -> Sets {
     let sys = crate::icons::system_theme();
     let mut icons = vec![Card { name: String::new(), title: crate::tf!("как в системе: {}", "as the system: {}", "como no sistema: {}", sys), imgs: preview("") }];
     icons.extend(all.iter().filter(|f| f.icons).map(|f| Card { name: f.name.clone(), title: f.title.clone(), imgs: preview(&f.name) }));
+    let fg = crate::gfx::C(ramp[4]);
+    let mut ui_icons = vec![Card { name: String::new(), title: crate::tf!("встроенные (7×7)", "built-in (7×7)", "embutidos (7×7)"), imgs: yami_px::ui_icons::preview("", UI_SAMPLES, 2, fg) }];
+    for p in yami_px::ui_icons::list() {
+        ui_icons.push(Card { imgs: yami_px::ui_icons::preview(&p.name, UI_SAMPLES, 2, fg), name: p.name, title: p.title });
+    }
     let mut cursors = vec![Card { name: "yami".into(), title: crate::tf!("пиксельный, в цвет палитры", "pixel, in the palette", "pixel, na paleta"), imgs: vec![] }];
     cursors.extend(all.iter().filter(|f| f.cursors).map(|f| Card { name: f.name.clone(), title: f.title.clone(), imgs: cursor_img(&f.dir, 32).into_iter().collect() }));
     cursors.push(Card { name: "system".into(), title: crate::tf!("не трогать", "leave alone", "não mexer"), imgs: vec![] });
-    Sets { icons, cursors }
+    Sets { icons, ui_icons, cursors }
 }
 
 /// стрелка набора курсоров: left_ptr (или default/arrow) ближайшего к want размера
@@ -321,6 +330,92 @@ fn theme_dirs(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// папки наборов UI-значков: сама папка (icons.json / pack.json / *.png / *.svg) или подпапки (до 3 уровней)
+fn ui_pack_dirs(root: &Path) -> Vec<PathBuf> {
+    if yami_px::ui_icons::is_pack_dir(root) {
+        return vec![root.to_path_buf()];
+    }
+    let mut out = Vec::new();
+    let mut q = vec![(root.to_path_buf(), 0)];
+    while let Some((d, depth)) = q.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) || e.file_name().to_string_lossy().starts_with(".stage-") {
+                continue;
+            }
+            if yami_px::ui_icons::is_pack_dir(&p) {
+                out.push(p);
+            } else if depth < 3 {
+                q.push((p, depth + 1));
+            }
+        }
+    }
+    out.truncate(32);
+    out
+}
+
+/// установка внешнего набора UI-значков (архив или папка) в ~/.config/yami/ui-icons/<имя>
+pub fn install_ui_icons(src: &Path) -> Result<Vec<String>, String> {
+    let dest = yami_px::ui_icons::user_dir();
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let work = dest.join(format!(".yami-ui-add-{}-{}", std::process::id(), crate::clock::unix_now()));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&work).map_err(|e| e.to_string())?;
+    }
+    let res = (|| {
+        let from = if meta.is_dir() {
+            src.to_path_buf()
+        } else {
+            if meta.len() > 256 << 20 {
+                return Err(crate::tf!("архив больше 256 МБ", "the archive is over 256 MB", "o arquivo passa de 256 MB"));
+            }
+            unpack(src, &work)?;
+            work.clone()
+        };
+        let found = ui_pack_dirs(&from);
+        if found.is_empty() {
+            return Err(crate::tf!("здесь нет набора UI: нужен icons.json, pack.json или *.png", "no UI icon pack here: needs icons.json, pack.json, or *.png", "nenhum pacote de UI aqui: precisa de icons.json, pack.json ou *.png"));
+        }
+        let mut names = Vec::new();
+        for d in found {
+            let raw_name = if d == work {
+                src.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            } else {
+                d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            };
+            let name = raw_name.trim_end_matches(".tar").to_string();
+            if !yami_px::ui_icons::good_pack_name(&name) {
+                continue;
+            }
+            let to = dest.join(&name);
+            let stage = work.join(format!(".stage-{name}"));
+            if meta.is_dir() || d == work {
+                let ok = std::process::Command::new("cp").arg("-a").arg("--").arg(&d).arg(&stage).status().map(|s| s.success()).unwrap_or(false);
+                if !ok {
+                    continue;
+                }
+            } else if std::fs::rename(&d, &stage).is_err() {
+                continue;
+            }
+            if std::fs::symlink_metadata(&to).is_ok() {
+                let _ = if to.is_dir() && !std::fs::symlink_metadata(&to).map(|m| m.file_type().is_symlink()).unwrap_or(false) { std::fs::remove_dir_all(&to) } else { std::fs::remove_file(&to) };
+            }
+            if std::fs::rename(&stage, &to).is_ok() {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return Err(crate::tf!("набор не поставился (имя или права)", "the set was not installed (name or permissions)", "o conjunto não foi instalado (nome ou permissões)"));
+        }
+        Ok(names)
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    res
+}
+
 // ── настройки → вид ─────────────────────────────────────────────────────────
 
 /// сетка карточек; sel — имя выбранной; act — что делает клик по i-й
@@ -405,6 +500,28 @@ pub fn draw_icons(ui: &mut Ui, st: &State, b: R, mut y: i32) -> i32 {
     add_row(ui, st, b, y)
 }
 
+/// «значки интерфейса»: встроенные 7×7 и внешние наборы из ~/.config/yami/ui-icons
+pub fn draw_ui_icons(ui: &mut Ui, st: &State, b: R, mut y: i32) -> i32 {
+    let s = &st.set;
+    match &st.sets {
+        Some(sets) => y = cards(ui, &sets.ui_icons, &s.ui_icons, b, y, Act::SUiIconSet, false),
+        None => {
+            ui.text_in(PX, R::new(b.x, y, b.w, 20), "собираю наборы…", ui.t.text_faint);
+            y += 28;
+        }
+    }
+    let bw = 180;
+    let ow = 136;
+    ui.button(R::new(b.x, y, bw, 26), "добавить набор UI…", "plus", Tone::Plain, false, !st.sets_busy, Act::SCycle("ui_set_add"));
+    ui.button(R::new(b.x + bw + 8, y, ow, 26), "открыть папку", "folder", Tone::Plain, false, true, Act::SCycle("ui_set_open"));
+    let note = crate::tf!("icons.json / *.png → ~/.config/yami/ui-icons", "icons.json / *.png → ~/.config/yami/ui-icons", "icons.json / *.png → ~/.config/yami/ui-icons");
+    let nx = b.x + bw + ow + 18;
+    if b.right() > nx + 40 {
+        ui.text_in(PX, R::new(nx, y, b.right() - nx, 26), &note, ui.t.text_faint);
+    }
+    y + 40
+}
+
 /// «курсор»: размер и наборы карточками
 pub fn draw_cursors(ui: &mut Ui, st: &State, b: R, mut y: i32) -> i32 {
     let s = &st.set;
@@ -468,9 +585,42 @@ impl App {
             Some(Ok(n)) => crate::tf!("поставлено: {}", "installed: {}", "instalado: {}", n.join(", ")),
             Some(Err(e)) => e,
         };
+        yami_px::ui_icons::reload();
         self.st.sets = None;
         self.st.sets_busy = false;
         self.open_settings_tab("look");
+    }
+
+    /// добавить внешний набор UI-значков из архива (yami-files) → ~/.config/yami/ui-icons
+    pub fn ui_sets_add(&mut self) {
+        self.close_modal();
+        let tx = self.tx.clone();
+        let from = yami_px::paths::xdg_dir("DOWNLOAD").filter(|d| d.is_dir()).unwrap_or_else(crate::config::home);
+        let title = crate::i18n::tr("набор значков интерфейса").to_string();
+        std::thread::spawn(move || {
+            let pats = ["tar.gz", "tgz", "tar.xz", "txz", "tar.bz2", "tar.zst", "tar", "zip", "7z"].map(|e| format!("*.{e}")).join(";");
+            let filter = format!("Archives|{pats}|application/x-compressed-tar;application/x-xz-compressed-tar;application/x-bzip-compressed-tar;application/x-zstd-compressed-tar;application/x-tar;application/zip;application/x-7z-compressed");
+            let got = crate::proc::files_pick("open", &from, &["--title", &title, "--filter", &filter]);
+            let res = got.map(|p| install_ui_icons(Path::new(&p)));
+            let _ = tx.send(Msg::SetAdded(res));
+        });
+    }
+
+    /// открыть ~/.config/yami/ui-icons в файловом менеджере
+    pub fn ui_sets_open(&mut self) {
+        let dir = yami_px::ui_icons::user_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        self.close_modal();
+        App::open_dir(dir.to_string_lossy().into_owned());
+    }
+
+    /// набор UI-значков выбран: применить сразу и сохранить в shell.json / style.json
+    pub fn ui_icons_apply(&mut self) {
+        yami_px::ui_icons::set(&self.st.set.ui_icons);
+        self.settings_changed();
+        let j = self.st.set.to_json();
+        let _ = crate::config::write_atomic(&crate::config::settings_path(), &j);
+        self.set_saved = j;
     }
 
     /// набор значков выбран: шелл сразу, GTK и Qt — recolor --icons

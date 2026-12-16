@@ -632,9 +632,15 @@ pub fn foot(cx: &Cx, p: &P) -> Res {
     let s = |k: &str| a_get(&a, k).trim_start_matches('#').to_string();
     // foot 1.22: секция [colors] стала [colors-dark] (старое имя ещё читается, но с предупреждением)
     let sec = if output_of(&["foot", "--version"]).and_then(|o| first_version(&o)).is_some_and(|v| v >= (1, 22)) { "colors-dark" } else { "colors" };
-    let mut lines = vec![format!("# YAMI: пишет {WHO} по палитре шелла (include в foot.ini)"), format!("[{sec}]"), format!("foreground={}", s("foreground")), format!("background={}", s("background")), format!("selection-foreground={}", s("selection_foreground")), format!("selection-background={}", s("selection_background")), format!("cursor={} {}", p.g("bg").trim_start_matches('#'), s("cursor")), format!("urls={}", p.g("bright").trim_start_matches('#'))]; // i18n-ok
+    let cursor = format!("{} {}", p.g("bg").trim_start_matches('#'), s("cursor"));
+    let mut lines = vec![format!("# YAMI: пишет {WHO} по палитре шелла (include в foot.ini)"), format!("[{sec}]"), format!("foreground={}", s("foreground")), format!("background={}", s("background")), format!("selection-foreground={}", s("selection_foreground")), format!("selection-background={}", s("selection_background")), format!("urls={}", p.g("bright").trim_start_matches('#'))]; // i18n-ok
     lines.extend((0..8).map(|i| format!("regular{i}={}", s(&format!("color{i}")))));
     lines.extend((0..8).map(|i| format!("bright{i}={}", s(&format!("color{}", i + 8)))));
+    if sec == "colors-dark" {
+        lines.push(format!("cursor={cursor}"));
+    } else {
+        lines.extend(["[cursor]".into(), format!("color={cursor}")]);
+    }
     let inc = cx.cfg.join("foot/yami-colors.ini");
     write(&inc, &(lines.join("\n") + "\n"))?;
     // foot раскрывает «~/» в include сам; вне дома (XDG_CONFIG_HOME где-то ещё) — полный путь

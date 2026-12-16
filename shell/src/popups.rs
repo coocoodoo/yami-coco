@@ -252,8 +252,7 @@ fn sound(ui: &mut Ui, st: &State, b: R) {
     let mut y = head(ui, b, "speaker", "звук", &sink);
     // выход
     ui.button(R::new(b.x, y + 18, 26, 22), "", if a.muted { "mute" } else { "speaker" }, Tone::Ghost, a.muted, true, Act::VolMute);
-    let v = if a.muted { "тишина".to_string() } else { format!("{:.0}%", a.volume * 100.0) };
-    ui.slider(R::new(b.x + 34, y, b.w - 34, 40), "громкость", a.volume.min(1.0) as f32, &v, 20, Act::VolSlider);
+    crate::ui::output_slider(ui, R::new(b.x + 34, y, b.w - 34, 40), a, 30);
     y += 50;
     y = devices(ui, st, b, y, "выход", &a.sinks, &a.sink, Act::Sink);
     // разъём того же выхода: колонки сзади или наушники спереди

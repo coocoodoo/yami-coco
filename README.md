@@ -17,6 +17,17 @@ A pixel-art desktop shell for Wayland, drawn in whole pixels: niri, Hyprland, sw
 
 </div>
 
+## RG Cube fork
+
+This fork of [Trendorin/yami](https://github.com/Trendorin/yami) adds touch and on-screen keyboard support, volume controls, custom UI icon packs, and changes to the launcher, dock, and window controls.
+
+- **Settings → Bar → Modules** — Drag **Hide left** just before the clock. Click the arrow to fold away everything to its left in that group. The arrow slides the icons away with a burst of sparks. The clock and anything after it stay visible.
+- **Settings → Bar → Look** — Turn on **12-hour clock** for AM/PM. Seconds and date have separate switches.
+
+The [rgcube branch](https://github.com/coocoodoo/yami-coco/tree/rgcube) preserves the customized v3.1.0 source. The default branch also includes subsequent upstream fixes. To build the modified shell, use [the manual build instructions](#building-the-shell-by-hand) from a checkout of this fork. The installer and release links below point to upstream Yami.
+
+The launcher keyboard button depends on the optional `rgcube-osk-toggle` helper and `wvkbd-mobintl`. Personal settings and external icon packs live outside this repository.
+
 https://github.com/user-attachments/assets/d5cbbf36-4591-4cba-adb6-3eda963a2db0
 
 <img src=".github/assets/clean.png" width="100%" alt="The yami desktop as it is: the bar, the clock, CPU and music widgets on the pixel wallpaper">

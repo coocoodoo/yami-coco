@@ -22,7 +22,18 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const SIZE: (i32, i32) = (648, 478);
-const ROW: i32 = 30;
+pub const GHOST_SIZE: (i32, i32) = (220, 44);
+pub const ROW: i32 = 30;
+
+#[derive(Clone, Debug)]
+pub struct AppDrag {
+    pub app_id: String,
+    pub name: String,
+    pub icon: String,
+    pub over_dock: bool,
+    pub vis_slot: usize,
+    pub pin_slot: usize,
+}
 pub const ROWS: usize = 11;
 /// миниатюра картинки из буфера в строке списка
 const TW: i32 = 48;
@@ -70,6 +81,7 @@ pub struct LState {
     pub field: Field,
     pub cur: usize,
     pub scroll: usize,
+    pub visible_rows: usize,
     pub clip: bool,
     pub clip_lines: Vec<String>,
     pub pins: Vec<Pin>,
@@ -143,9 +155,12 @@ fn clip_dir_private() -> std::path::PathBuf {
 }
 
 fn score(hay: &str, q: &str) -> i32 {
-    let hay = hay.to_lowercase();
     if q.is_empty() {
         return 1;
+    }
+    let hay = hay.to_lowercase();
+    if hay == q {
+        return 120;
     }
     if hay.starts_with(q) {
         return 100;
@@ -157,21 +172,19 @@ fn score(hay: &str, q: &str) -> i32 {
         }
         return 60;
     }
-    let qc: Vec<char> = q.chars().collect();
-    let mut j = 0;
-    for ch in hay.chars() {
-        if j < qc.len() && ch == qc[j] {
-            j += 1;
-        }
-    }
-    if j == qc.len() {
-        20
-    } else {
-        0
-    }
+    let mut chars = hay.chars();
+    if q.chars().all(|wanted| chars.any(|c| c == wanted)) { 20 } else { 0 }
 }
 
 impl LState {
+    pub fn file_query(&self) -> Option<String> {
+        self.field.text.trim().strip_prefix('/').map(|q| q.trim().to_lowercase())
+    }
+
+    fn delete_clip_row(&self) -> bool {
+        self.clip && self.field.sel().is_none() && self.field.cur == self.field.text.chars().count()
+    }
+
     pub fn open(&mut self, clip: bool, apps: &[DApp], wins: &[Win]) {
         self.field.clear();
         self.cur = 0;
@@ -185,17 +198,24 @@ impl LState {
     }
     pub fn set_mode(&mut self, clip: bool, apps: &[DApp], wins: &[Win]) {
         self.clip = clip;
+        self.confirm_wipe = None;
         self.cur = 0;
         self.scroll = 0;
         self.refresh(apps, wins);
     }
+    pub fn rows(&self) -> usize {
+        if self.visible_rows == 0 { ROWS } else { self.visible_rows }
+    }
     /// выбранная строка всегда в видимой части списка
     pub fn keep_visible(&mut self) {
+        let rows = self.rows();
+        self.cur = self.cur.min(self.items.len().saturating_sub(1));
+        self.scroll = self.scroll.min(self.items.len().saturating_sub(rows));
         if self.cur < self.scroll {
             self.scroll = self.cur;
         }
-        if self.cur >= self.scroll + ROWS {
-            self.scroll = self.cur + 1 - ROWS;
+        if self.cur >= self.scroll + rows {
+            self.scroll = self.cur + 1 - rows;
         }
     }
     /// миниатюры картинок, которых ещё нет: одна нить по очереди, сначала закреплённые
@@ -233,6 +253,7 @@ impl LState {
     /// лаунчер закрыт: миниатюры — из памяти, нить — бросить
     pub fn thumbs_free(&mut self) {
         self.tgen.fetch_add(1, Ordering::Relaxed);
+        self.fgen.fetch_add(1, Ordering::Relaxed);
         self.thumbs = HashMap::new();
     }
 
@@ -252,7 +273,7 @@ impl LState {
         if !self.clip {
             if let Some(items) = self.prefixed(&q) {
                 self.items = items;
-                self.cur = self.cur.min(self.items.len().saturating_sub(1));
+                self.keep_visible();
                 return;
             }
         }
@@ -275,33 +296,36 @@ impl LState {
                 }
             }
         } else {
-            let mut scored: Vec<(f32, usize)> = vec![];
+            let mut scored: Vec<(f32, Item)> = vec![];
             for (i, a) in apps.iter().enumerate() {
+                let id_score = score(&a.id, &q);
                 let s = (score(&a.name, &q) as f32)
                     .max(score(&a.generic, &q) as f32 * 0.8)
                     .max(score(&a.keywords, &q) as f32 * 0.6)
                     .max(score(&a.comment, &q) as f32 * 0.3)
-                    .max(score(&a.id, &q) as f32 * 0.5);
+                    .max(if id_score == 120 { 120.0 } else { id_score as f32 * 0.5 });
                 if s > 0.0 {
                     let used = *self.counts.get(&a.id).unwrap_or(&0) as f32;
-                    scored.push((s + used.min(40.0) * if q.is_empty() { 1.0 } else { 0.25 }, i));
+                    let rank = s + used.min(40.0) * if q.is_empty() { 1.0 } else { 0.25 };
+                    scored.push((rank, Item { kind: Kind::App(i), name: a.name.clone(), sub: if a.generic.is_empty() { a.comment.clone() } else { a.generic.clone() }, icon: a.icon.clone() }));
                 }
             }
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(apps[a.1].name.cmp(&apps[b.1].name)));
             if !q.is_empty() {
                 if crate::calc::looks_like(&q) {
                     out.extend(calc_item(&q));
                 }
                 for (id, name, icon) in SYS {
-                    if score(name, &q) >= 60 || score(crate::i18n::tr(name), &q) >= 60 {
-                        out.push(Item { kind: Kind::Sys(id), name: name.to_string(), sub: "система".into(), icon: icon.to_string() });
+                    let s = score(name, &q).max(score(crate::i18n::tr(name), &q));
+                    if s >= 60 {
+                        // Enter should prefer an exact app to a similarly named system
+                        // action, and an app prefix to a partial action such as reboot.
+                        let rank = if s == 120 { 115.0 } else { s as f32 - 15.0 };
+                        scored.push((rank, Item { kind: Kind::Sys(id), name: name.to_string(), sub: "система".into(), icon: icon.to_string() }));
                     }
                 }
             }
-            for (_, i) in scored.into_iter().take(80) {
-                let a = &apps[i];
-                out.push(Item { kind: Kind::App(i), name: a.name.clone(), sub: if a.generic.is_empty() { a.comment.clone() } else { a.generic.clone() }, icon: a.icon.clone() });
-            }
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            out.extend(scored.into_iter().map(|(_, item)| item));
             if !q.is_empty() {
                 // открытые окна — по заголовку и программе; после программ: запуск чаще
                 for w in wins.iter().filter(|w| score(&w.title, &q) >= 60 || score(&w.app_id, &q) >= 60).take(8) {
@@ -311,7 +335,7 @@ impl LState {
             }
         }
         self.items = out;
-        self.cur = self.cur.min(self.items.len().saturating_sub(1));
+        self.keep_visible();
     }
 }
 
@@ -361,7 +385,7 @@ fn settings_items(q: &str, min: i32) -> Vec<Item> {
         } else {
             score(name, q).max(score(crate::i18n::tr(name), q)).max(words.split(' ').map(|w| score(w, q)).max().unwrap_or(0))
         };
-        if s >= min {
+        if q.is_empty() || s >= min {
             hits.push((s, Item { kind: Kind::Setting(id), name: crate::tf!("настройки → {}", "settings → {}", "configurações → {}", crate::i18n::tr(name)), sub: String::new(), icon: icon.to_string() }));
         }
     }
@@ -390,6 +414,9 @@ pub fn find_files(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String) {
             }
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             for e in rd.flatten() {
+                if seen >= 60_000 || found.len() >= 400 || gen.load(Ordering::Relaxed) != my {
+                    break;
+                }
                 seen += 1;
                 let name = e.file_name().to_string_lossy().to_string();
                 if name.starts_with('.') {
@@ -404,7 +431,7 @@ pub fn find_files(tx: Sender<Msg>, gen: Arc<AtomicU64>, q: String) {
                     stack.push((e.path(), depth + 1));
                 }
             }
-            if seen > 60_000 || found.len() > 400 {
+            if seen >= 60_000 || found.len() >= 400 {
                 break;
             }
         }
@@ -481,7 +508,17 @@ pub(crate) fn wl_copy(data: Vec<u8>, mime: &str) {
 }
 
 impl App {
-    fn lrefresh(&mut self) {
+    // Row indices are only valid until the next query or async result.
+    pub(crate) fn invalidate_launcher_rows(&mut self) {
+        self.close_menu();
+        if self.press.as_ref().is_some_and(|p| matches!(p.act, Act::LRun(_) | Act::LPin(_) | Act::LDel(_) | Act::LWipe)) {
+            self.press = None;
+            self.launcher_drag_cancel();
+        }
+    }
+
+    pub(crate) fn lrefresh(&mut self) {
+        self.invalidate_launcher_rows();
         self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
         self.dirty(&SKind::Modal);
     }
@@ -491,7 +528,8 @@ impl App {
         match it.kind {
             Kind::App(ai) => {
                 if let Some(a) = self.st.apps.get(ai).cloned() {
-                    *self.st.launcher.counts.entry(a.id.clone()).or_insert(0) += 1;
+                    let count = self.st.launcher.counts.entry(a.id.clone()).or_insert(0);
+                    *count = count.saturating_add(1);
                     let _ = config::write_atomic(&config::state_dir().join("launch.json"), &serde_json::to_string(&self.st.launcher.counts).unwrap_or_default());
                     let mut argv = exec_argv(&a.exec);
                     if a.terminal {
@@ -597,11 +635,156 @@ impl App {
                 pins.insert(0, Pin { id, file, mime: mime.into(), image: ext != "txt", name, ts });
                 save_pins(&pins);
             }
+            Kind::App(idx) => {
+                if let Some(id) = self.st.apps.get(idx).map(|a| a.id.clone()) {
+                    self.toggle_dock_pin(&id);
+                }
+                return;
+            }
             _ => return,
         }
         self.st.launcher.load_pins();
         self.st.launcher.thumbs_start(self.tx.clone());
         self.lrefresh();
+    }
+
+    pub fn toggle_dock_pin(&mut self, id: &str) {
+        let pins = &mut self.st.set.dock_pins;
+        if let Some(pos) = pins.iter().position(|p| p == id) {
+            pins.remove(pos);
+        } else {
+            pins.push(id.to_string());
+        }
+        self.settings_changed();
+        self.sync_dock();
+        self.dirty(&SKind::Modal);
+    }
+
+    /// контекстное меню программы в лаунчере по ПКМ: закрепить в доке / запустить
+    pub fn launcher_menu(&mut self, i: usize, sid: u32, zone: R) {
+        let Some(it) = self.st.launcher.items.get(i).cloned() else { return };
+        let Kind::App(idx) = it.kind else {
+            self.launcher_pin(i);
+            return;
+        };
+        let Some(app) = self.st.apps.get(idx).cloned() else { return };
+        let pinned = self.st.set.dock_pins.iter().any(|p| p == &app.id);
+        let items = vec![
+            crate::menu::MItem::new(
+                if pinned { "убрать из дока" } else { "закрепить в доке" },
+                "pin",
+                crate::menu::MAct::DockPin(app.id.clone()),
+            ),
+            crate::menu::MItem::new("запустить", "right", crate::menu::MAct::LauncherRun(i)),
+        ];
+        let (out, x, y) = if let Some(s) = self.surfs.get(&sid) {
+            let (ow, oh) = self.output_size(&s.output);
+            let (mx, my) = self.modal_at.filter(|(msid, _)| *msid == sid).map(|(_, p)| p).unwrap_or(((ow - s.w) / 2, (oh - s.h) / 2));
+            let (px, py) = self.ptr.filter(|p| p.0 == sid).map(|p| (p.1 as i32, p.2 as i32)).unwrap_or((zone.x + zone.w / 2, zone.bottom()));
+            (s.output.clone(), mx + px + 2, my + py + 2)
+        } else {
+            (self.focus_out(), 200, 200)
+        };
+        self.open_menu(crate::menu::MenuState::new(&out, x, y, &app.name, items));
+    }
+
+    /// перетаскивание программы из лаунчера в док: плавающая иконка под курсором и подсветка слота в доке
+    pub fn launcher_drag(&mut self, i: usize, sid: u32, x: f64, y: f64) {
+        let Some((out, mw, mh)) = self.surfs.get(&sid).map(|s| (s.output.clone(), s.w, s.h)) else { return };
+        let (ow, oh) = self.output_size(&out);
+        let (mx, my) = self.modal_at.filter(|(msid, _)| *msid == sid).map(|(_, p)| p).unwrap_or(((ow - mw) / 2, (oh - mh) / 2));
+        let (sx, sy) = (mx + x.round() as i32, my + y.round() as i32);
+        if self.st.launcher_drag.is_none() {
+            let Some(it) = self.st.launcher.items.get(i).cloned() else { return };
+            let Kind::App(idx) = it.kind else { return };
+            let Some(app) = self.st.apps.get(idx).cloned() else { return };
+            self.close_menu();
+            self.st.launcher_drag = Some(AppDrag {
+                app_id: app.id,
+                name: app.name,
+                icon: app.icon,
+                over_dock: false,
+                vis_slot: 0,
+                pin_slot: self.st.set.dock_pins.len(),
+            });
+            // плавно выдвинуть док, даже если он был спрятан
+            if self.st.set.dock {
+                self.st.dock_leave = None;
+                self.st.dock_hover = true;
+                self.sync_dock();
+            }
+            let (gw, gh) = GHOST_SIZE;
+            let (gx, gy) = (sx - 24, sy - gh / 2);
+            let gid = self.mk(
+                SKind::DragGhost,
+                &out,
+                smithay_client_toolkit::shell::wlr_layer::Layer::Overlay,
+                "yami-drag",
+                smithay_client_toolkit::shell::wlr_layer::Anchor::TOP | smithay_client_toolkit::shell::wlr_layer::Anchor::LEFT,
+                (gw, gh),
+                (gy, 0, 0, gx),
+                -1,
+                smithay_client_toolkit::shell::wlr_layer::KeyboardInteractivity::None,
+            );
+            if let Some(s) = self.surfs.get_mut(&gid) {
+                s.input = Some(vec![]);
+            }
+            self.dirty_where(|k| matches!(k, SKind::Dim | SKind::Modal | SKind::Dock));
+        }
+        let (gw, gh) = GHOST_SIZE;
+        let (gx, gy) = ((sx - 24).clamp(0, (ow - gw).max(0)), (sy - gh / 2).clamp(0, (oh - gh).max(0)));
+        if let Some(gid) = self.find(&SKind::DragGhost).into_iter().next() {
+            self.move_surface(gid, gx, gy);
+        }
+        let (over, vis_slot, pin_slot) = self.dock_drop_target(&out, sx, sy);
+        if let Some(d) = self.st.launcher_drag.as_mut() {
+            if d.over_dock != over || d.vis_slot != vis_slot || d.pin_slot != pin_slot {
+                d.over_dock = over;
+                d.vis_slot = vis_slot;
+                d.pin_slot = pin_slot;
+                self.dirty_where(|k| matches!(k, SKind::DragGhost | SKind::Dock));
+            }
+        }
+    }
+
+    pub fn launcher_drag_end(&mut self) {
+        let Some(d) = self.st.launcher_drag.take() else { return };
+        for gid in self.find(&SKind::DragGhost) {
+            self.destroy(gid);
+        }
+        if d.over_dock {
+            let pins = &mut self.st.set.dock_pins;
+            let mut dst = d.pin_slot.min(pins.len());
+            if let Some(old) = pins.iter().position(|p| p == &d.app_id) {
+                pins.remove(old);
+                if old < dst {
+                    dst = dst.saturating_sub(1);
+                }
+            }
+            pins.insert(dst.min(pins.len()), d.app_id.clone());
+            if self.st.set.dock_bounce && self.st.set.anim() {
+                self.st.dock_bounce.retain(|b| b.0 != d.app_id);
+                self.st.dock_bounce.push((d.app_id, Instant::now()));
+            }
+            self.settings_changed();
+            self.sync_dock();
+        }
+        if self.st.dock_hover {
+            self.st.dock_leave = Some(Instant::now());
+        }
+        self.dirty_where(|k| matches!(k, SKind::Dim | SKind::Modal | SKind::Dock));
+    }
+
+    pub fn launcher_drag_cancel(&mut self) {
+        if self.st.launcher_drag.take().is_some() {
+            for gid in self.find(&SKind::DragGhost) {
+                self.destroy(gid);
+            }
+            if self.st.dock_hover {
+                self.st.dock_leave = Some(Instant::now());
+            }
+            self.dirty_where(|k| matches!(k, SKind::Dim | SKind::Dock));
+        }
     }
 
     pub fn launcher_del(&mut self, i: usize) {
@@ -635,24 +818,28 @@ impl App {
     pub fn launcher_key(&mut self, e: &KeyEvent) {
         let l = &mut self.st.launcher;
         let n = l.items.len();
+        let page = l.rows().saturating_sub(1).max(1);
         match e.keysym {
-            Keysym::Escape => self.close_modal(),
+            Keysym::Escape => {
+                if self.st.menu.is_some() {
+                    self.close_menu();
+                } else {
+                    self.close_modal();
+                }
+            }
             Keysym::Return | Keysym::KP_Enter => {
                 let c = l.cur;
                 self.launcher_run(c);
             }
             Keysym::Down => l.cur = (l.cur + 1).min(n.saturating_sub(1)),
             Keysym::Up => l.cur = l.cur.saturating_sub(1),
-            Keysym::Page_Down => l.cur = (l.cur + 10).min(n.saturating_sub(1)),
-            Keysym::Page_Up => l.cur = l.cur.saturating_sub(10),
+            Keysym::Page_Down => l.cur = (l.cur + page).min(n.saturating_sub(1)),
+            Keysym::Page_Up => l.cur = l.cur.saturating_sub(page),
             Keysym::Tab | Keysym::ISO_Left_Tab => {
                 let c = !l.clip;
-                l.set_mode(c, &self.st.apps, &self.st.niri.wins);
-                if c {
-                    load_clip(self.tx.clone());
-                }
+                self.toggle_modal(Modal::Launcher, c);
             }
-            Keysym::Delete if l.clip && l.field.cur == l.field.text.chars().count() => {
+            Keysym::Delete if l.delete_clip_row() => {
                 let c = l.cur;
                 self.launcher_del(c);
             }
@@ -673,7 +860,9 @@ impl App {
             }
             _ => {
                 let mods = self.mods;
-                if App::edit_field(&mut self.st.launcher.field, e, &mods) {
+                let moving = matches!(e.keysym, Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End)
+                    || (mods.ctrl && crate::keys::latin_letter(e) == Some('A'));
+                if App::edit_field(&mut self.st.launcher.field, e, &mods) && !moving {
                     self.launcher_typed();
                 }
             }
@@ -684,18 +873,23 @@ impl App {
 
     /// запрос поменялся (набрали или пришёл `msg launcher ТЕКСТ`): список с начала, `/` ищет файлы
     pub fn launcher_typed(&mut self) {
+        self.invalidate_launcher_rows();
         let l = &mut self.st.launcher;
+        l.confirm_wipe = None;
         l.cur = 0;
         l.scroll = 0;
-        let q = l.field.text.trim();
-        if !l.clip && q.starts_with('/') {
-            let rest = q[1..].trim().to_lowercase();
-            if rest != l.files.0 {
-                find_files(self.tx.clone(), l.fgen.clone(), rest);
-            }
+        if let Some(rest) = l.file_query().filter(|q| !l.clip && q != &l.files.0) {
+            find_files(self.tx.clone(), l.fgen.clone(), rest);
+        } else {
+            l.fgen.fetch_add(1, Ordering::Relaxed);
         }
         l.refresh(&self.st.apps, &self.st.niri.wins);
     }
+}
+
+pub(crate) fn has_osk() -> bool {
+    static HAS_OSK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_OSK.get_or_init(|| std::path::Path::new("/usr/local/bin/rgcube-osk-toggle").is_file() && std::path::Path::new("/usr/bin/wvkbd-mobintl").is_file())
 }
 
 pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
@@ -723,7 +917,18 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
 
     // поиск
     let fx = 14;
-    let field = R::new(fx, head.bottom() + 13, fr.w - 28, 32);
+    let mut field = R::new(fx, head.bottom() + 13, fr.w - 28, 32);
+    // Keep the keyboard button at a fixed position when the clear button appears.
+    if has_osk() {
+        let button = R::new(field.right() - 32, field.y, 32, 32);
+        ui.button(button, "", "keys", Tone::Plain, false, true, Act::LauncherKeyboard);
+        field.w -= 38;
+    }
+    if !l.field.text.is_empty() {
+        let button = R::new(field.right() - 32, field.y, 32, 32);
+        ui.button(button, "", "close", Tone::Plain, false, true, Act::LauncherClear);
+        field.w -= 38;
+    }
     ui.field(field, &l.field, if l.clip { "ищи в буфере… Enter — скопировать" } else { "напиши… Enter — запустить" }, true, false, Act::Block);
 
     // список
@@ -785,9 +990,11 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
         } else {
             ui.text_in(PX, R::new(x, r.y, nw, r.h - 2), name, nc);
         }
+        let app_pinned = matches!(it.kind, Kind::App(idx) if st.apps.get(idx).is_some_and(|a| st.set.dock_pins.iter().any(|p| p == &a.id)));
+        let sub_pad = if l.clip { 60 } else if matches!(it.kind, Kind::App(_)) { 36 } else { 16 };
         if !it.sub.is_empty() {
             let sx = x + nw + 10;
-            let sr = R::new(sx, r.y, r.right() - sx - 16, r.h - 2);
+            let sr = R::new(sx, r.y, (r.right() - sx - sub_pad).max(0), r.h - 2);
             let sc = if cur { t.text } else { t.text_faint };
             if matches!(it.kind, Kind::App(_) | Kind::File(_)) {
                 ui.cv.text_in(ui.f, PX, sr, &it.sub, sc);
@@ -795,8 +1002,11 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
                 ui.text_in(PX, sr, &it.sub, sc);
             }
         }
-        // в буфере: закрепить и удалить на выбранной строке
-        if l.clip && (cur || hov) {
+        // Touchscreens have no hover. Keep the visible pin and its hit zone together.
+        if !l.clip && matches!(it.kind, Kind::App(_)) {
+            ui.button(R::new(r.right() - 32, r.y + 1, 28, 26), "", "pin", Tone::Ghost, app_pinned, true, Act::LPin(vi));
+        }
+        if l.clip {
             let pinned = matches!(it.kind, Kind::Pin(_));
             ui.button(R::new(r.right() - 54, r.y + 3, 24, 22), "", "pin", Tone::Ghost, pinned, true, Act::LPin(vi));
             ui.button(R::new(r.right() - 28, r.y + 3, 24, 22), "", "trash", Tone::Ghost, false, true, Act::LDel(vi));
@@ -822,4 +1032,112 @@ pub fn draw(ui: &mut Ui, st: &State, w: i32, h: i32) {
     // строка подсказок внизу
     let hint = if l.clip { "Enter — скопировать · Ctrl+P — закрепить · Del — удалить · Tab — программы" } else { "Enter — запустить · = считать · > команда · / файлы · ? настройки · Tab — буфер" };
     ui.text_in(PX, R::new(fx, fr.h - 30, fr.w - 28, 20), hint, t.text_faint);
+}
+
+/// плавающая карточка программы под курсором при перетаскивании из лаунчера в док
+pub fn draw_ghost(ui: &mut Ui, st: &State, w: i32, h: i32) {
+    let Some(d) = &st.launcher_drag else { return };
+    let t = ui.t;
+    let r = R::new(0, 0, w - 4, h - 4);
+    let border = if d.over_dock { t.ember } else { t.red };
+    ui.cv.pxbox(r, &BoxStyle::new(t.panel.alpha(0.95), border).bevel(true).shadow(4));
+    let isz = 26;
+    ui.app_icon(&d.icon, 8, (r.h - isz) / 2, isz, 1.0);
+    let badge_w = if d.over_dock { 26 } else { 0 };
+    let tx = 8 + isz + 8;
+    let tw = (r.w - tx - 8 - badge_w).max(0);
+    ui.cv.text_in(ui.f, PX, R::new(tx, 0, tw, r.h), &d.name, t.text_hi);
+    if d.over_dock {
+        let br = R::new(r.w - 26, (r.h - 20) / 2, 20, 20);
+        ui.cv.pxbox(br, &BoxStyle::new(t.red, crate::theme::CLEAR).bevel(true));
+        ui.cv.icon_in("pin", br, 2, t.on_accent);
+    }
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    fn app(id: &str, name: &str) -> DApp {
+        DApp { id: id.into(), name: name.into(), ..DApp::default() }
+    }
+
+    #[test]
+    fn browsing_reaches_the_whole_catalog_and_refresh_clamps_scroll() {
+        let mut l = LState::default();
+        let apps: Vec<_> = (0..107).map(|i| app(&format!("id{i}"), &format!("App {i:03}"))).collect();
+        l.refresh(&apps, &[]);
+        assert_eq!(l.items.len(), 107);
+        l.cur = 106;
+        l.keep_visible();
+        assert_eq!(l.scroll, 107 - ROWS);
+        l.visible_rows = 4;
+        l.keep_visible();
+        assert_eq!(l.scroll, 103);
+        l.refresh(&apps[..3], &[]);
+        assert_eq!((l.cur, l.scroll), (2, 0));
+        l.refresh(&[], &[]);
+        assert_eq!((l.cur, l.scroll), (0, 0));
+    }
+
+    #[test]
+    fn exact_app_and_desktop_id_beat_popular_prefixes() {
+        let apps = [app("tool-extra", "Tool Extra"), app("tool", "Tool")];
+        let mut l = LState::default();
+        l.counts.insert("tool-extra".into(), 500);
+        l.field.set("  ToOl  ");
+        l.refresh(&apps, &[]);
+        assert!(matches!(l.items[0].kind, Kind::App(1)));
+        let apps = [app("tool-extra", "Tool Extra"), app("tool", "Friendly Name")];
+        l.refresh(&apps, &[]);
+        assert!(matches!(l.items[0].kind, Kind::App(1)));
+    }
+
+    #[test]
+    fn partial_system_action_does_not_override_a_matching_app() {
+        let mut l = LState::default();
+        l.field.set("пере");
+        l.refresh(&[app("translate", "Переводчик")], &[]);
+        assert!(matches!(l.items[0].kind, Kind::App(0)));
+        assert!(l.items.iter().any(|i| matches!(i.kind, Kind::Sys("reboot"))));
+    }
+
+    #[test]
+    fn settings_prefix_lists_tabs_before_filtering() {
+        let mut l = LState::default();
+        l.field.set("?");
+        l.refresh(&[], &[]);
+        assert_eq!(l.items.len(), crate::settings::tabs().count());
+        l.field.set("?vrr");
+        l.refresh(&[], &[]);
+        assert!(matches!(l.items[0].kind, Kind::Setting("screens")));
+    }
+
+    #[test]
+    fn slash_query_is_normalized_and_unrelated_results_stay_hidden() {
+        let mut l = LState::default();
+        l.field.set(" /  RÖM  ");
+        assert_eq!(l.file_query().as_deref(), Some("röm"));
+        l.files = ("old".into(), vec!["old-file".into()]);
+        l.refresh(&[], &[]);
+        assert!(l.items.is_empty());
+        l.field.set("browser");
+        assert_eq!(l.file_query(), None);
+    }
+
+    #[test]
+    fn deleting_selected_search_text_does_not_delete_history() {
+        let mut l = LState::default();
+        l.clip = true;
+        l.field.set("café");
+        assert!(l.delete_clip_row());
+        l.field.select_all();
+        assert!(!l.delete_clip_row());
+        l.field.delete();
+        assert!(l.field.text.is_empty());
+        l.confirm_wipe = Some(Instant::now());
+        l.set_mode(false, &[], &[]);
+        assert!(!l.delete_clip_row());
+        assert!(l.confirm_wipe.is_none());
+    }
 }
