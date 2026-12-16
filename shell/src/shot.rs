@@ -115,6 +115,7 @@ const TARGETS: &[&str] = &[
     "notif:shot",
     "grid",
     "osd",
+    "osd:boost",
     "lock",
     "curtain",
     "curtain:badge",
@@ -718,6 +719,10 @@ fn shoot(st: &mut State, res: &mut Res, target: &str, path: &Path) {
             (1280, 720)
         }
         "osd" => {
+            if arg == "boost" {
+                st.audio.volume = crate::audio::OUTPUT_MAX;
+                st.audio.muted = false;
+            }
             st.osd = Some((match arg { "curtain" => "curtain", "bright" => "bright", _ => "volume" }, Instant::now()));
             st.bright = Some(0.65);
             if arg == "curtain" {

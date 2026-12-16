@@ -15,6 +15,60 @@ use crate::ui::{Act, Cur, Tone, Ui};
 use serde_json::json;
 use smithay_client_toolkit::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
 use smithay_client_toolkit::shell::WaylandSurface;
+use std::time::Instant;
+
+/// высота невидимой полоски у верхнего края развёрнутого окна, которая выдвигает заголовок
+pub const MAX_EDGE_H: i32 = 3;
+/// задержка после ухода курсора, прежде чем заголовок развёрнутого окна начнёт плавно уезжать
+const MAX_LEAVE_MS: u128 = 260;
+
+#[derive(Clone, Debug)]
+pub struct MaxTitleState {
+    pub win: u64,
+    pub out: String,
+    /// цель: true — выдвинут, false — спрятан
+    pub want: bool,
+    /// 0.0 (спрятан) .. 1.0 (полностью виден)
+    pub prog: f32,
+    pub at: Instant,
+    /// когда курсор встал на верхнюю полоску (ждём MAX_ENTER_MS перед выдвижением)
+    pub hover_at: Option<Instant>,
+    /// когда курсор ушёл с заголовка
+    pub leave: Option<Instant>,
+}
+
+impl MaxTitleState {
+    /// шаг анимации: возвращает (сдвиг oy, прозрачность, идёт ли анимация, полностью ли спрятан)
+    pub fn step(&mut self, now: Instant, anim: bool, speed: f32) -> (i32, f32, bool, bool) {
+        let target = if self.want { 1.0 } else { 0.0 };
+        if !anim {
+            self.prog = target;
+            self.at = now;
+        } else {
+            let dt = now.saturating_duration_since(self.at).as_secs_f32().min(0.05);
+            self.at = now;
+            let dur = (if self.want { 0.19 } else { 0.16 }) * speed.max(0.1);
+            let step = (dt / dur).max(0.0);
+            if self.prog < target {
+                self.prog = (self.prog + step).min(target);
+            } else if self.prog > target {
+                self.prog = (self.prog - step).max(target);
+            }
+        }
+        let ease = max_title_ease(self.prog);
+        let oy = -((1.0 - ease) * TITLE_H as f32).round() as i32;
+        let opacity = (0.25 + 0.75 * ease).clamp(0.0, 1.0);
+        let moving = (self.prog - target).abs() > 0.001;
+        let hidden = !self.want && self.prog <= 0.001;
+        (oy, opacity, moving, hidden)
+    }
+}
+
+/// плавная кривая (ease-out cubic), монотонная — при развороте на полпути нет скачка
+pub fn max_title_ease(p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    1.0 - (1.0 - p).powi(3)
+}
 
 /// плавающие окна видимых столов, снизу вверх
 fn stack(st: &State, out: &str) -> Vec<Win> {
@@ -187,7 +241,7 @@ impl App {
                         [ar, R::new(ar.x, ar.y - TITLE_H, ar.w, TITLE_H), grip_of(ar)]
                     }).collect();
                     let bar = R::new(tr.x, tr.y - TITLE_H, tr.w, TITLE_H);
-                    if bar.bottom() > 0 && bar.y < oh {
+                    if bar.bottom() >= 0 && bar.y < oh {
                         titles.extend(piece(w.id, &out, bar, &above));
                     }
                     let g = grip_of(tr);
@@ -197,17 +251,221 @@ impl App {
                 }
             }
         }
-        // пока тащим — положение того, за что тянут, ведёт шелл: ответы niri запаздывают
+        // пока тащим — не обрезаем область ввода и не маскируем заголовок/ручку,
+        // но координаты берём из фактического положения окна у niri (WindowLayoutsChanged),
+        // чтобы заголовок и окно не разъезжались при перетаскивании и упоре в край экрана
         let (mut by_title, mut by_grip) = (None, None);
         match self.press.as_ref().filter(|p| p.moved).map(|p| &p.act) {
             Some(Act::TDrag(id)) => by_title = Some(*id),
             Some(Act::TSize(id)) => by_grip = Some(*id),
             _ => {}
         }
+        let prev_titles: Vec<u64> = self.surfs.values().filter_map(|s| if let SKind::Title(id) = s.kind { Some(id) } else { None }).collect();
         self.place(true, titles, by_title);
         self.place(false, grips, by_grip);
+        self.sync_max_title(&prev_titles);
         let live: Vec<u64> = self.surfs.values().filter_map(|s| if let SKind::Title(id) | SKind::Grip(id) = s.kind { Some(id) } else { None }).collect();
         self.st.titles.retain(|id, _| live.contains(id));
+    }
+
+    /// развёрнутое окно (до краёв рабочей области, но не fullscreen): для него в режиме «стол»
+    /// включается автоскрытый заголовок, который плавно выезжает при подведении курсора
+    pub(crate) fn is_maximized(&self, w: &Win, out: &str) -> bool {
+        if w.fullscreen || self.st.niri.is_min(w) {
+            return false;
+        }
+        let (ow, oh) = self.output_size(out);
+        let (bt, br, bb, bl) = self.bar_reserve(out);
+        let (ww, wh) = ((ow - bl - br).max(1), (oh - bt - bb).max(1));
+        let (tw, th) = (w.layout.size.0.round() as i32, w.layout.size.1.round() as i32);
+        // настоящее fullscreen (игра/видео) занимает весь монитор вместе с местом бара
+        if (bt + br + bb + bl) > 0 && tw >= ow && th >= oh {
+            return false;
+        }
+        tw >= ww - 4 && th >= wh - 4
+    }
+
+    pub fn sync_max_title(&mut self, prev_titles: &[u64]) {
+        let on = self.st.niri.stacking && self.st.set.titlebars && !self.st.locked && !self.st.niri.overview && !self.st.game.fullscreen && crate::comp::niri();
+        let target = if on {
+            self.st.niri.focused_win().and_then(|w| {
+                let ws = self.st.niri.ws.iter().find(|x| Some(x.id) == w.ws && x.active)?;
+                let out = ws.output.clone();
+                self.is_maximized(w, &out).then_some((w.id, out))
+            })
+        } else {
+            None
+        };
+        match target {
+            None => {
+                self.st.max_title = None;
+                let rm: Vec<u32> = self.surfs.iter().filter(|(_, s)| matches!(s.kind, SKind::MaxTitle(_) | SKind::MaxTitleEdge(_))).map(|(i, _)| *i).collect();
+                for sid in rm {
+                    self.destroy(sid);
+                }
+                return;
+            }
+            Some((win, out)) => {
+                let same = self.st.max_title.as_ref().is_some_and(|m| m.win == win && m.out == out);
+                if !same {
+                    let just_maxed = prev_titles.contains(&win);
+                    self.st.max_title = Some(MaxTitleState {
+                        win,
+                        out: out.clone(),
+                        want: false,
+                        prog: if just_maxed { 1.0 } else { 0.0 },
+                        at: Instant::now(),
+                        hover_at: None,
+                        leave: None,
+                    });
+                }
+            }
+        }
+        let Some(mt) = self.st.max_title.as_ref() else { return };
+        let (win, out, show) = (mt.win, mt.out.clone(), mt.want || mt.prog > 0.001);
+        let (ow, _) = self.output_size(&out);
+        let (bt, br, _, bl) = self.bar_reserve(&out);
+        let work_w = (ow - bl - br).max(1);
+        if show {
+            let rm: Vec<u32> = self
+                .surfs
+                .iter()
+                .filter(|(_, s)| matches!(s.kind, SKind::MaxTitleEdge(_)) || matches!(s.kind, SKind::MaxTitle(id) if id != win || s.output != out))
+                .map(|(i, _)| *i)
+                .collect();
+            for sid in rm {
+                self.destroy(sid);
+            }
+            let existing = self.surfs.iter().find(|(_, s)| s.kind == SKind::MaxTitle(win) && s.output == out).map(|(i, _)| *i);
+            match existing {
+                Some(sid) => {
+                    self.move_surface(sid, bl, bt);
+                    if let Some(s) = self.surfs.get_mut(&sid) {
+                        if s.w != work_w || s.h != TITLE_H {
+                            s.layer.set_size(work_w as u32, TITLE_H as u32);
+                            s.layer.commit();
+                        }
+                        s.dirty = true;
+                    }
+                }
+                None => {
+                    let sid = self.mk(SKind::MaxTitle(win), &out, Layer::Top, "yami-title", Anchor::TOP | Anchor::LEFT, (work_w, TITLE_H), (bt, 0, 0, bl), -1, KeyboardInteractivity::None);
+                    if let Some(s) = self.surfs.get_mut(&sid) {
+                        s.margin = (bl, bt);
+                        s.applied = (bl, bt);
+                        s.input = Some(vec![R::new(0, 0, work_w, MAX_EDGE_H)]);
+                    }
+                }
+            }
+        } else {
+            let rm: Vec<u32> = self
+                .surfs
+                .iter()
+                .filter(|(_, s)| matches!(s.kind, SKind::MaxTitle(_)) || matches!(s.kind, SKind::MaxTitleEdge(id) if id != win || s.output != out))
+                .map(|(i, _)| *i)
+                .collect();
+            for sid in rm {
+                self.destroy(sid);
+            }
+            let existing = self.surfs.iter().find(|(_, s)| s.kind == SKind::MaxTitleEdge(win) && s.output == out).map(|(i, _)| *i);
+            match existing {
+                Some(sid) => {
+                    self.move_surface(sid, bl, bt);
+                    if let Some(s) = self.surfs.get_mut(&sid) {
+                        if s.w != work_w || s.h != MAX_EDGE_H {
+                            s.layer.set_size(work_w as u32, MAX_EDGE_H as u32);
+                            s.layer.commit();
+                        }
+                    }
+                }
+                None => {
+                    let sid = self.mk(SKind::MaxTitleEdge(win), &out, Layer::Top, "yami-title-edge", Anchor::TOP | Anchor::LEFT, (work_w, MAX_EDGE_H), (bt, 0, 0, bl), -1, KeyboardInteractivity::None);
+                    if let Some(s) = self.surfs.get_mut(&sid) {
+                        s.margin = (bl, bt);
+                        s.applied = (bl, bt);
+                    }
+                }
+            }
+        }
+    }
+
+    /// курсор коснулся верхнего края развёрнутого окна: запомнить момент (выдвинется после titlebar_delay)
+    pub fn max_title_edge_enter(&mut self) {
+        if self.st.modal.is_some() || self.st.popup.is_some() {
+            return;
+        }
+        let delay_ms = (self.st.set.titlebar_delay.clamp(0.0, 5.0) * 1000.0).round() as u128;
+        if delay_ms == 0 {
+            if let Some(mt) = self.st.max_title.as_mut() {
+                mt.hover_at = None;
+                mt.want = true;
+                mt.at = Instant::now();
+                mt.leave = Some(Instant::now());
+            }
+            self.sync_max_title(&[]);
+            return;
+        }
+        if let Some(mt) = self.st.max_title.as_mut() {
+            if !mt.want && mt.hover_at.is_none() {
+                mt.hover_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// курсор ушёл с верхней полоски раньше, чем прошла задержка — отменить выдвижение
+    pub fn max_title_edge_leave(&mut self) {
+        if let Some(mt) = self.st.max_title.as_mut() {
+            mt.hover_at = None;
+        }
+    }
+
+    /// курсор вошёл на выдвинутый заголовок развёрнутого окна или ушёл с него
+    pub fn max_title_hover(&mut self, on: bool) {
+        let Some(mt) = self.st.max_title.as_mut() else { return };
+        if on {
+            mt.hover_at = None;
+            mt.leave = None;
+            if !mt.want {
+                mt.want = true;
+                mt.at = Instant::now();
+                self.dirty_where(|k| matches!(k, SKind::MaxTitle(_)));
+            }
+        } else if mt.want && mt.leave.is_none() {
+            mt.leave = Some(Instant::now());
+        }
+    }
+
+    /// тик: задержка наведения у края (titlebar_delay) — выдвинуть; ушёл с заголовка — плавно задвинуть обратно
+    pub fn max_title_tick(&mut self) {
+        let delay_ms = (self.st.set.titlebar_delay.clamp(0.0, 5.0) * 1000.0).round() as u128;
+        let should_show = self.st.modal.is_none()
+            && self.st.popup.is_none()
+            && self.st.max_title.as_ref().and_then(|m| m.hover_at).is_some_and(|t| t.elapsed().as_millis() >= delay_ms);
+        if should_show {
+            if let Some(mt) = self.st.max_title.as_mut() {
+                mt.hover_at = None;
+                mt.want = true;
+                mt.at = Instant::now();
+                // если курсор успел уйти до появления MaxTitle — таймер уберёт его обратно;
+                // иначе Enter на самом MaxTitle сбросит leave в None
+                mt.leave = Some(Instant::now());
+            }
+            self.sync_max_title(&[]);
+            return;
+        }
+        let holding = self.press.as_ref().is_some_and(|p| matches!(self.surf_kind(p.sid), Some(SKind::MaxTitle(_))));
+        if holding || self.st.menu.is_some() {
+            return;
+        }
+        let should_hide = self.st.max_title.as_ref().and_then(|m| m.leave).is_some_and(|t| t.elapsed().as_millis() >= MAX_LEAVE_MS);
+        if should_hide {
+            if let Some(mt) = self.st.max_title.as_mut() {
+                mt.leave = None;
+                mt.want = false;
+                mt.at = Instant::now();
+            }
+            self.dirty_where(|k| matches!(k, SKind::MaxTitle(_)));
+        }
     }
 
     /// поставить поверхности одного вида (заголовки или ручки) по списку: лишние убрать сразу
@@ -229,23 +487,28 @@ impl App {
             }
         }
         for w in want {
+            let is_held = held == Some(w.id);
             let g = self.st.titles.entry(w.id).or_default();
             if is_title {
-                g.covered = w.cov;
+                g.covered = if is_held { vec![] } else { w.cov };
             } else {
-                g.grip_covered = w.cov;
-            }
-            if held == Some(w.id) {
-                continue;
+                g.grip_covered = if is_held { vec![] } else { w.cov };
             }
             let (r, ns) = (w.r, if is_title { "yami-title" } else { "yami-grip" });
             match have.iter().find(|h| h.1 == w.id && h.2 == w.out).map(|h| h.0) {
                 None => {
-                    let sid = self.mk(kind(w.id), &w.out, Layer::Top, ns, Anchor::TOP | Anchor::LEFT, (r.w, r.h), (r.y, 0, 0, r.x), -1, KeyboardInteractivity::None);
+                    let top = self.bar_bottom(&w.out);
+                    let mut ry = r.y;
+                    if is_title && ry < top && !is_held {
+                        // новое или только что восстановленное плавающее окно: сдвинуть ниже, чтобы заголовок не срезало сверху
+                        self.st.niri.act(json!({"MoveFloatingWindow": {"id": w.id, "x": {"AdjustFixed": 0.0}, "y": {"AdjustFixed": (top - ry) as f64}}}));
+                        ry = top;
+                    }
+                    let sid = self.mk(kind(w.id), &w.out, Layer::Top, ns, Anchor::TOP | Anchor::LEFT, (r.w, r.h), (ry, 0, 0, r.x), -1, KeyboardInteractivity::None);
                     if let Some(s) = self.surfs.get_mut(&sid) {
-                        s.margin = (r.x, r.y);
-                        s.applied = (r.x, r.y);
-                        s.input = Some(w.vis);
+                        s.margin = (r.x, ry);
+                        s.applied = (r.x, ry);
+                        s.input = if is_held { None } else { Some(w.vis) };
                     }
                 }
                 Some(sid) => {
@@ -257,7 +520,7 @@ impl App {
                             s.layer.set_size(r.w as u32, r.h as u32);
                             s.layer.commit();
                         }
-                        s.input = Some(w.vis);
+                        s.input = if is_held { None } else { Some(w.vis) };
                         s.dirty = true;
                     }
                 }
@@ -265,10 +528,20 @@ impl App {
         }
     }
 
-    /// тянем ручку: окно растёт на ту же разницу (niri: AdjustFixed к ожидаемому размеру),
-    /// ручка едет сразу, не дожидаясь niri
+    /// тянем ручку: окно растёт на ту же разницу, ручка следует за реальным размером окна из niri
     pub fn grip_drag(&mut self, win: u64, sid: u32, start: (i32, i32), dx: f64, dy: f64) {
         let Some((x0, y0)) = self.st.niri.win(win).and_then(|w| w.layout.pos) else { return };
+        if self.tdrag.map(|t| t.0) != Some(win) {
+            if let Some(s) = self.surfs.get_mut(&sid) {
+                if s.input.is_some() {
+                    s.input = None;
+                    s.dirty = true;
+                }
+            }
+            if let Some(g) = self.st.titles.get_mut(&win) {
+                g.grip_covered.clear();
+            }
+        }
         // не меньше MIN_W×MIN_H: угол не левее и не выше этого
         let dx = dx.round().max((x0.round() as i32 + MIN_W - GRIP_IN - start.0) as f64);
         let dy = dy.round().max((y0.round() as i32 + MIN_H - GRIP_IN - start.1) as f64);
@@ -278,10 +551,6 @@ impl App {
         }
         if my != 0.0 {
             self.st.niri.act(json!({"SetWindowHeight": {"id": win, "change": {"AdjustFixed": my as i32}}}));
-        }
-        self.drag_follow(sid, start.0 + dx as i32, start.1 + dy as i32);
-        if let Some(g) = self.st.titles.get_mut(&win) {
-            g.grip_covered.clear();
         }
     }
 
@@ -297,27 +566,37 @@ impl App {
         Some((mx, my))
     }
 
-    /// поверхность едет за мышью сразу, не дожидаясь niri; пока тащим, ловит клики всей площадью
-    /// (куски под чужими окнами — тоже)
-    fn drag_follow(&mut self, sid: u32, x: i32, y: i32) {
-        if let Some(s) = self.surfs.get_mut(&sid) {
-            if s.input.is_some() {
-                s.input = None;
-                s.dirty = true;
+    /// тащим заголовок: окно едет на ту же разницу, а заголовок синхронизируется с реальным
+    /// положением окна из WindowLayoutsChanged, чтобы они не разъезжались
+    pub fn title_drag(&mut self, win: u64, sid: u32, start: (i32, i32), dx: f64, dy: f64) {
+        // потянули за автоскрытый заголовок развёрнутого окна — вернуть в плавающее
+        if self.st.niri.win(win).is_some_and(|w| !w.floating) {
+            self.press = None;
+            self.tdrag = None;
+            self.window_op(win, "maximize");
+            return;
+        }
+        if self.tdrag.map(|t| t.0) != Some(win) {
+            if let Some(w) = self.st.niri.win(win) {
+                if !w.focused {
+                    self.st.niri.act(json!({"FocusWindow": {"id": win}}));
+                }
+            }
+            if let Some(s) = self.surfs.get_mut(&sid) {
+                if s.input.is_some() {
+                    s.input = None;
+                    s.dirty = true;
+                }
+            }
+            if let Some(g) = self.st.titles.get_mut(&win) {
+                g.covered.clear();
             }
         }
-        self.move_surface(sid, x, y);
-    }
-
-    /// тащим заголовок: окно едет на ту же разницу (niri: смещение относительно текущего)
-    pub fn title_drag(&mut self, win: u64, sid: u32, start: (i32, i32), dx: f64, dy: f64) {
-        let (dx, dy) = (dx.round(), dy.round());
+        let min_y = self.st.niri.win(win).map(|w| self.win_top(w) - TITLE_H).unwrap_or(0);
+        let dx = dx.round();
+        let dy = dy.round().max((min_y - start.1) as f64);
         let Some((mx, my)) = self.drag_step(win, dx, dy) else { return };
         self.st.niri.act(json!({"MoveFloatingWindow": {"id": win, "x": {"AdjustFixed": mx}, "y": {"AdjustFixed": my}}}));
-        self.drag_follow(sid, start.0 + dx as i32, (start.1 + dy as i32).max(0));
-        if let Some(g) = self.st.titles.get_mut(&win) {
-            g.covered.clear();
-        }
     }
 
     pub fn title_drag_end(&mut self, win: u64) {
@@ -355,5 +634,48 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn max_title_slides_smoothly_in_and_out() {
+        let t0 = Instant::now();
+        let mut s = MaxTitleState { win: 1, out: "DP-1".into(), want: true, prog: 0.0, at: t0, hover_at: None, leave: None };
+        let (oy0, _, moving0, hidden0) = s.step(t0, true, 1.0);
+        assert_eq!(oy0, -TITLE_H);
+        assert!(moving0 && !hidden0);
+
+        let mut prev_oy = oy0;
+        let mut t = t0;
+        for _ in 0..20 {
+            t += Duration::from_millis(16);
+            let (oy, op, _, hidden) = s.step(t, true, 1.0);
+            assert!(oy >= prev_oy && oy <= 0);
+            assert!(op >= 0.25 && op <= 1.0);
+            assert!(!hidden);
+            prev_oy = oy;
+        }
+        assert_eq!(prev_oy, 0);
+
+        s.want = false;
+        s.at = t;
+        let mut reached_hidden = false;
+        for _ in 0..20 {
+            t += Duration::from_millis(16);
+            let (oy, _, _, hidden) = s.step(t, true, 1.0);
+            assert!(oy <= prev_oy && oy >= -TITLE_H);
+            prev_oy = oy;
+            if hidden {
+                reached_hidden = true;
+                break;
+            }
+        }
+        assert!(reached_hidden);
+        assert_eq!(prev_oy, -TITLE_H);
     }
 }

@@ -16,6 +16,39 @@ use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_surface;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
+#[derive(Default)]
+pub(crate) struct VolumeWheel {
+    remainder: i32,
+    last: Option<Instant>,
+}
+
+impl VolumeWheel {
+    fn steps(&mut self, units: i32, now: Instant) -> i32 {
+        // The Cube's right stick emits fractional wheel events at up to 125 Hz.
+        // One complete wheel notch is 120 units, not one input packet.
+        if self.last.is_none_or(|t| now.duration_since(t) > Duration::from_millis(300))
+            || self.remainder.signum() != units.signum() {
+            self.remainder = 0;
+        }
+        self.last = Some(now);
+        let total = self.remainder.saturating_add(units);
+        self.remainder = total % 120;
+        total / 120
+    }
+}
+
+#[test]
+fn stick_accumulates_volume_notches_and_resets_on_reversal_or_pause() {
+    let mut wheel = VolumeWheel::default();
+    let t = Instant::now();
+    for _ in 0..11 { assert_eq!(wheel.steps(-10, t), 0); }
+    assert_eq!(wheel.steps(-10, t), -1);
+    assert_eq!(wheel.steps(119, t), 0);
+    assert_eq!(wheel.steps(-60, t), 0);
+    assert_eq!(wheel.steps(-60, t + Duration::from_secs(1)), 0);
+    assert_eq!(wheel.steps(240, t + Duration::from_secs(1)), 2);
+}
+
 impl App {
     // ── ввод ────────────────────────────────────────────────────────────────
     pub(crate) fn zone_at(&self, sid: u32, x: f64, y: f64) -> Option<Zone> {
@@ -68,14 +101,27 @@ impl App {
     pub(crate) fn on_pointer(&mut self, e: &PointerEvent) {
         let Some(sid) = self.surf_of(&e.surface) else { return };
         let (x, y) = e.position;
+        // У мыши и сенсора одно нажатие. События мыши не должны сдвинуть
+        // или отпустить жест пальца, но enter/leave для наведения нужны.
+        let touching = self.active_touch().is_some();
+        if touching && !matches!(e.kind, PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. }) {
+            return;
+        }
         match e.kind {
             PointerEventKind::Enter { serial } => {
                 if matches!(self.surf_kind(sid), Some(SKind::Dock | SKind::DockEdge)) {
                     self.dock_hover(true);
                 }
+                match self.surf_kind(sid) {
+                    Some(SKind::MaxTitleEdge(_)) => self.max_title_edge_enter(),
+                    Some(SKind::MaxTitle(_)) => self.max_title_hover(true),
+                    _ => {}
+                }
                 self.enter_serial = serial;
                 self.cursor_now = None;
-                self.ptr = Some((sid, x, y));
+                if !touching {
+                    self.ptr = Some((sid, x, y));
+                }
                 let c = self.zone_at(sid, x, y).map(|z| z.cur).unwrap_or(Cur::Default);
                 self.set_cursor(c);
                 self.mark(sid);
@@ -87,7 +133,12 @@ impl App {
                 if matches!(self.surf_kind(sid), Some(SKind::Dock | SKind::DockEdge)) {
                     self.dock_hover(false);
                 }
-                if self.ptr.map(|p| p.0) == Some(sid) {
+                match self.surf_kind(sid) {
+                    Some(SKind::MaxTitleEdge(_)) => self.max_title_edge_leave(),
+                    Some(SKind::MaxTitle(_)) => self.max_title_hover(false),
+                    _ => {}
+                }
+                if !touching && self.ptr.map(|p| p.0) == Some(sid) {
                     self.ptr = None;
                 }
                 self.mark(sid);
@@ -122,12 +173,15 @@ impl App {
                     let start = (sx, sy);
                     self.press = Some(Press { sid, act: z.act.clone(), button, x, y, zone: z.r, ax: x + sx as f64, ay: y + sy as f64, moved: false, start, origin: (sx, sy) });
                     if z.act.is_drag() && button == 0x110 {
-                        self.on_drag(x, y);
-                        self.set_cursor(if matches!(z.act, Act::TSize(_)) { Cur::Resize } else { Cur::Grab });
+                        if !matches!(z.act, Act::LRun(_)) {
+                            self.on_drag(x, y);
+                            self.set_cursor(if matches!(z.act, Act::TSize(_)) { Cur::Resize } else { Cur::Grab });
+                        }
                     }
                 } else {
                     // клик мимо панели — по затемнению или ловцу: закрыть
                     match self.surf_kind(sid) {
+                        Some(SKind::Dim) if self.st.menu.is_some() => self.close_menu(),
                         Some(SKind::Dim) if self.st.modal == Some(Modal::Walls) => self.walls_back(),
                         // щелчок мимо мастера не закрывает его: сначала вопрос
                         Some(SKind::Dim) if self.st.welcome.is_some() => self.welcome_ask(),
@@ -160,12 +214,15 @@ impl App {
                 }
             }
             PointerEventKind::Axis { vertical, .. } => {
-                let d = if vertical.discrete != 0 { vertical.discrete as f64 } else if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 } else { vertical.absolute / 15.0 };
-                if d.abs() < 0.01 {
-                    return;
-                }
                 if let Some(z) = self.zone_at(sid, x, y) {
-                    let d = if d > 0.0 { 1 } else { -1 };
+                    let d = if z.act.is_output_volume() && vertical.value120 != 0 {
+                        self.volume_wheel.steps(vertical.value120, Instant::now())
+                    } else {
+                        let d = if vertical.discrete != 0 { vertical.discrete as f64 } else if vertical.value120 != 0 { vertical.value120 as f64 / 120.0 } else { vertical.absolute / 15.0 };
+                        if d.abs() < 0.01 { return; }
+                        if d > 0.0 { 1 } else { -1 }
+                    };
+                    if d == 0 { return; }
                     // окно настроек: колесо листает вкладку, если есть куда (ползунки и числа под
                     // курсором не меняются сами, пока листаешь); листать нечего — как раньше
                     let settings = self.st.modal == Some(crate::app::Modal::Settings) && self.surfs.get(&sid).is_some_and(|s| s.kind == SKind::Modal);
@@ -181,7 +238,8 @@ impl App {
 
     pub(crate) fn on_drag(&mut self, x: f64, y: f64) {
         let Some(p) = self.press.as_mut() else { return };
-        if (x - p.x).abs() + (y - p.y).abs() > 3.0 {
+        let thresh = if matches!(p.act, Act::LRun(_)) { 6.0 } else { 3.0 };
+        if (x - p.x).abs() + (y - p.y).abs() > thresh {
             p.moved = true;
         }
         let sid = p.sid;
@@ -198,7 +256,7 @@ impl App {
                 let f = (frac * seg as f32).ceil() / seg as f32;
                 self.slider_set(key, from + f * (to - from));
             }
-            Act::VolSlider => audio::set_volume(frac as f64 * 1.0),
+            Act::VolSlider => audio::set_volume(audio::slider_volume(frac)),
             Act::Bright(-1) => self.control_drag(&Act::CtlBright, frac),
             Act::Bright(i) => self.ddc_drag(i as usize, frac),
             // панель управления: ползунки стоят, клетки снизу вверх
@@ -224,6 +282,15 @@ impl App {
             Act::TSize(win) => {
                 if p.moved {
                     self.grip_drag(win, sid, start, dx, dy);
+                }
+                return;
+            }
+            Act::LRun(i) => {
+                if p.moved {
+                    if self.touch_pt.is_none() {
+                        self.set_cursor(Cur::Grab);
+                    }
+                    self.launcher_drag(i, sid, x, y);
                 }
                 return;
             }
@@ -299,6 +366,9 @@ impl App {
     pub(crate) fn on_drag_end(&mut self, p: &Press) {
         if let Act::TDrag(win) | Act::TSize(win) = p.act {
             self.title_drag_end(win);
+        }
+        if let Act::LRun(_) = p.act {
+            self.launcher_drag_end();
         }
         if let Act::MDrag = p.act {
             self.mdrag = None;

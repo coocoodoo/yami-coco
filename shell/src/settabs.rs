@@ -289,6 +289,8 @@ pub(crate) fn tab_look(ui: &mut Ui, st: &State, b: R) {
     y += 38;
     y = title(ui, b.x, y, b.w, "значки программ");
     y = crate::iconsets::draw_icons(ui, st, b, y);
+    y = title(ui, b.x, y, b.w, "значки интерфейса");
+    y = crate::iconsets::draw_ui_icons(ui, st, b, y);
     y = title(ui, b.x, y, b.w, "курсор");
     crate::iconsets::draw_cursors(ui, st, b, y);
 }
@@ -575,6 +577,15 @@ pub(crate) fn tab_windows(ui: &mut Ui, st: &State, b: R) {
     ui.toggle(R::new(b.x, y, half, 40), "окна плавают, как в DE", "Mod+Shift+Space — назад к ленте", s.stacking, Act::SBool("stacking"));
     if crate::comp::niri() {
         ui.toggle(R::new(b.x + half + 20, y, half, 40), "заголовки окон", "полоса с кнопками над окном", s.titlebars, Act::SBool("titlebars"));
+        if s.titlebars {
+            y += 50;
+            let val = if s.titlebar_delay <= 0.01 {
+                crate::tf!("сразу", "instant", "imediato").to_string()
+            } else {
+                crate::tf!("{:.1} с", "{:.1} s", "{:.1} s", s.titlebar_delay)
+            };
+            ui.slider(R::new(b.x, y, b.w, 40), "задержка заголовка у края", (s.titlebar_delay / 5.0).clamp(0.0, 1.0), &val, 10, Act::SSlider("titlebar_delay", 0.0, 5.0, 10));
+        }
     }
 }
 

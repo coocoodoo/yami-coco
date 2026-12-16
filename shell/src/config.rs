@@ -165,7 +165,11 @@ pub struct Settings {
     pub touchpad_tap: bool,
     pub touchpad_natural: bool,
     pub titlebars: bool,
+    /// задержка (с) перед выдвижением автоскрытого заголовка развёрнутого окна (0..5)
+    pub titlebar_delay: f32,
     pub icon_theme: String,
+    /// внешний набор значков интерфейса (~/.config/yami/ui-icons/<имя>); пусто — встроенные 7×7
+    pub ui_icons: String,
     /// значки программ пиксельными: чистая сетка 16–30 клеток (yami-px pixelate)
     pub icon_pixel: bool,
     /// пиксельные значки — в 4 тонах палитры, а не в своих цветах
@@ -200,6 +204,8 @@ pub struct Settings {
     pub bar_left: Vec<String>,
     pub bar_center: Vec<String>,
     pub bar_right: Vec<String>,
+    #[serde(alias = "barRightHidden")]
+    pub bar_drawer_closed: bool,
     /// gauge | graph | number
     pub cpu_style: String,
     /// модуль temp: "full" — как цп и память (подпись, шкала или график), "compact" — столбик и число
@@ -217,6 +223,7 @@ pub struct Settings {
     /// чужие программы, которые recolor красит по палитре (THEME_APPS; настройки → цвет → программы,
     /// установщик); выключенную yami не трогает. До 2.7 — appThemes: foot, cava, starship сверх остальных
     pub theme_apps: Vec<String>,
+    pub clock_twelve_hour: bool,
     pub clock_seconds: bool,
     pub clock_date: bool,
     pub task_width: i32,
@@ -490,6 +497,7 @@ pub const ALL_MODULES: &[(&str, &str)] = &[
     ("control", "панель управления"),
     ("settings", "настройки"),
     ("power", "питание"),
+    ("drawer", "скрыть слева"),
     ("sep", "разделитель"),
 ];
 
@@ -577,7 +585,9 @@ impl Default for Settings {
             touchpad_tap: true,
             touchpad_natural: true,
             titlebars: true,
+            titlebar_delay: 3.0,
             icon_theme: String::new(),
+            ui_icons: String::new(),
             icon_pixel: true,
             icon_tint: false,
             wallpaper: String::new(),
@@ -595,7 +605,8 @@ impl Default for Settings {
             wall_skwd_colors: true,
             bar_left: v(&["launcher", "sep", "workspaces", "sep", "mode"]),
             bar_center: v(&["tasks"]),
-            bar_right: v(&["tray", "sep", "net", "kb", "cpu", "ram", "bat", "profile", "sep", "vol", "bright", "sep", "clock", "sep", "control", "settings", "power"]),
+            bar_right: v(&["tray", "sep", "net", "kb", "cpu", "ram", "bat", "profile", "sep", "vol", "bright", "sep", "drawer", "clock", "sep", "control", "settings", "power"]),
+            bar_drawer_closed: false,
             cpu_style: "gauge".into(),
             temp_style: "full".into(),
             tray_mode: "icons".into(),
@@ -605,6 +616,7 @@ impl Default for Settings {
             privacy_cam: true,
             privacy_screen: true,
             theme_apps: THEME_APPS.iter().map(|a| a.0.to_string()).collect(),
+            clock_twelve_hour: false,
             clock_seconds: false,
             clock_date: true,
             task_width: 190,
@@ -789,7 +801,7 @@ impl Settings {
                 *s = s.chars().take(64).collect();
             }
         };
-        for f in [&mut self.font_shell, &mut self.font_files, &mut self.font_view, &mut self.font_ui, &mut self.font_mono, &mut self.icon_theme, &mut self.cursor] {
+        for f in [&mut self.font_shell, &mut self.font_files, &mut self.font_view, &mut self.font_ui, &mut self.font_mono, &mut self.icon_theme, &mut self.ui_icons, &mut self.cursor] {
             name(f);
         }
         self.lang = yami_px::i18n::normalize(&self.lang).into();
@@ -838,6 +850,10 @@ impl Settings {
         self.lock_after = self.lock_after.min(1440);
         self.screen_off_after = self.screen_off_after.min(1440);
         self.notif_timeout = self.notif_timeout.clamp(2, 600);
+        if !self.titlebar_delay.is_finite() {
+            self.titlebar_delay = 3.0;
+        }
+        self.titlebar_delay = self.titlebar_delay.clamp(0.0, 5.0);
         self.notif_max = self.notif_max.clamp(1, 20);
         self.notif_history = self.notif_history.clamp(10, 500);
         self.backup_keep = self.backup_keep.clamp(1, 100);
@@ -1125,8 +1141,8 @@ impl Settings {
     /// то, что шелл отдаёт всем модулям (~/.config/yami/style.json); те же ключи читает yami_px::look.
     /// Необязательное выкладывается, только когда задано: иначе решает пресет
     pub fn style_value(&self) -> serde_json::Value {
-        const KEYS: [&str; 21] = [
-            "preset", "palette", "accent", "tint", "glass", "lift", "inner", "light", "lang", "reveal", "revealGrain", "animations", "animSpeed", "lite", "iconTheme", "blurShell", "iconPixel", "iconTint",
+        const KEYS: [&str; 22] = [
+            "preset", "palette", "accent", "tint", "glass", "lift", "inner", "light", "lang", "reveal", "revealGrain", "animations", "animSpeed", "lite", "iconTheme", "uiIcons", "blurShell", "iconPixel", "iconTint",
             "fontShell", "fontFiles", "fontView",
         ];
         let all = serde_json::to_value(self).unwrap_or_default();

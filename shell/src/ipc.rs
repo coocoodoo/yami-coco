@@ -127,6 +127,8 @@ impl crate::app::App {
             "welcome" => self.welcome_open("hello"),
             c if c.starts_with("welcome ") => self.welcome_open(c["welcome ".len()..].trim()),
             "lock" => self.lock_now(),
+            "lock-osk" => self.lock_osk_toggle(),
+            "lock-osk-off" => self.lock_osk_hide(),
             "bar" => self.toggle_bar(),
             "stacking" => {
                 if self.st.locked {

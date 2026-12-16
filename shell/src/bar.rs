@@ -11,6 +11,9 @@ use crate::icons;
 use crate::theme::CLEAR;
 use crate::ui::{Act, Cur, Tone, Ui};
 
+mod drawer;
+pub(crate) use drawer::Slide;
+
 const H: i32 = BAR_H;
 
 /// тень плашки бара (плавает или уже экрана), px
@@ -84,30 +87,31 @@ pub fn draw(ui: &mut Ui, st: &State, out: &str, w: i32, h: i32) {
     // не хватает, сжимается он один (кнопки уже, заголовки короче). Достаётся первой группе с ним
     let has = |l: &[String]| l.iter().any(|m| m == "tasks");
     let at = if has(&set.bar_left) { 0 } else if has(&set.bar_center) { 1 } else if has(&set.bar_right) { 2 } else { 3 };
+    let drawer = drawer::Frame::new(st);
     let nat = tasks_width(st, out, i32::MAX);
     let tw = |g: usize, full: i32| if g == at { full } else { 0 };
     let mut grow = |full: i32| {
-        let lw = row(ui, st, out, &mut set.bar_left.iter(), 0, 1, false, tw(0, full));
-        let cw = row(ui, st, out, &mut set.bar_center.iter(), 0, 1, false, tw(1, full));
-        let rw = row(ui, st, out, &mut set.bar_right.iter(), 0, 1, false, tw(2, full));
+        let lw = drawer.group(ui, st, out, &set.bar_left, 0, 1, false, tw(0, full));
+        let cw = drawer.group(ui, st, out, &set.bar_center, 0, 1, false, tw(1, full));
+        let rw = drawer.group(ui, st, out, &set.bar_right, 0, 1, false, tw(2, full));
         let mids = mid * ((lw > 0 && (cw > 0 || rw > 0)) as i32 + (cw > 0 && rw > 0) as i32);
         lw + cw + rw + mids
     };
     let over = if at < 3 && nat > 0 { grow(nat) - (w - pad_l - pad_r) } else { 0 };
     let tw_now = if over > 0 { tasks_width(st, out, nat - over) } else { nat };
-    let left_end = row(ui, st, out, &mut set.bar_left.iter(), pad_l, 1, true, tw(0, tw_now));
-    let right_start = row(ui, st, out, &mut set.bar_right.iter().rev(), w - pad_r, -1, true, tw(2, tw_now));
+    let left_end = drawer.group(ui, st, out, &set.bar_left, pad_l, 1, true, tw(0, tw_now));
+    let right_start = drawer.group(ui, st, out, &set.bar_right, w - pad_r, -1, true, tw(2, tw_now));
 
     // середина: между левыми и правыми модулями
     let x0 = if left_end > pad_l { left_end + mid } else { left_end };
     let x1 = if right_start < w - pad_r { right_start - mid } else { right_start };
     let ctw = tw(1, tw_now);
-    let gw = row(ui, st, out, &mut set.bar_center.iter(), 0, 1, false, ctw);
+    let gw = drawer.group(ui, st, out, &set.bar_center, 0, 1, false, ctw);
     // по центру бара, как часы в большинстве шеллов; длинная левая группа (трек в «музыке»)
     // сдвигает середину ровно настолько, чтобы не наехать; after-left — сразу за левыми
     let cx = if set.bar_center_align == "after-left" { x0 } else { (w / 2 - gw / 2).clamp(x0, (x1 - gw).max(x0)) };
     ui.cv.push_clip(R::new(x0, 0, (x1 - x0).max(0), H));
-    row(ui, st, out, &mut set.bar_center.iter(), cx, 1, true, ctw);
+    drawer.group(ui, st, out, &set.bar_center, cx, 1, true, ctw);
     ui.cv.pop_clip();
 }
 
@@ -193,11 +197,20 @@ pub fn tray_icon(ui: &mut Ui, it: &crate::dbus::TrayItem, x: i32, y: i32, pixel:
     }
 }
 
+fn clock_hour(hour: u32, twelve: bool) -> (String, &'static str) {
+    if twelve {
+        (((hour + 11) % 12 + 1).to_string(), if hour < 12 { "AM" } else { "PM" })
+    } else {
+        (format!("{hour:02}"), "")
+    }
+}
+
 /// модуль бара: рисует (или только меряет) с левого края x, возвращает ширину
 fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) -> i32 {
     let t = ui.t;
     let cy = (H - 1) / 2;
     match m {
+        "drawer" => drawer::HANDLE, // painted once by Frame::group at the fold
         "launcher" => {
             if !measure {
                 let r = R::new(x, 0, 26, H - 1);
@@ -426,8 +439,9 @@ fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) ->
             if !measure {
                 let r = R::new(x, 0, w, H - 1);
                 let hov = ui.hover(r);
-                ui.cv.icon(if a.muted { "mute" } else { "speaker" }, x, cy - 7, 2, if a.muted { t.text_faint } else if hov { t.text_hi } else { t.text });
-                ui.text_in(PX, R::new(x + 19, 0, w - 19, H - 1), &s, if a.muted { t.text_faint } else { t.text });
+                let warning = crate::ui::volume_warning(a.volume, a.muted, &t);
+                ui.cv.icon(if a.muted { "mute" } else { "speaker" }, x, cy - 7, 2, warning.unwrap_or(if a.muted { t.text_faint } else if hov { t.text_hi } else { t.text }));
+                ui.text_in(PX, R::new(x + 19, 0, w - 19, H - 1), &s, warning.unwrap_or(if a.muted { t.text_faint } else { t.text }));
                 ui.zone(r, Act::Popup("sound"), Cur::Pointer);
             }
             w
@@ -460,7 +474,12 @@ fn module(ui: &mut Ui, st: &State, out: &str, m: &str, x: i32, measure: bool) ->
         }
         "clock" => {
             let tm = local_now();
-            let time = if st.set.clock_seconds { format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec) } else { format!("{:02}:{:02}", tm.hour, tm.min) };
+            let (hour, period) = clock_hour(tm.hour, st.set.clock_twelve_hour);
+            let mut time = if st.set.clock_seconds { format!("{hour}:{:02}:{:02}", tm.min, tm.sec) } else { format!("{hour}:{:02}", tm.min) };
+            if !period.is_empty() {
+                time.push(' ');
+                time.push_str(period);
+            }
             let date = format!("{} {:02}.{:02}", crate::i18n::tr(RU_DAY[tm.wday as usize]), tm.day, tm.mon);
             let tw = ui.w(PX, &time);
             let dw = if st.set.clock_date { ui.w(PX, &date) + 6 } else { 0 };
@@ -614,24 +633,25 @@ fn draw_v(ui: &mut Ui, st: &State, out: &str, h: i32) {
     let has = |l: &[String]| l.iter().any(|m| m == "tasks");
     let at = if has(&set.bar_left) { 0 } else if has(&set.bar_center) { 1 } else if has(&set.bar_right) { 2 } else { 3 };
     let th = |g: usize, full: i32| if g == at { full } else { 0 };
+    let drawer = drawer::Frame::new(st);
     let nat = vtasks_h(st, out, i32::MAX);
     let mut need = |full: i32| {
-        let a = col(ui, st, out, &mut set.bar_left.iter(), 0, 1, false, th(0, full));
-        let b = col(ui, st, out, &mut set.bar_center.iter(), 0, 1, false, th(1, full));
-        let c = col(ui, st, out, &mut set.bar_right.iter(), 0, 1, false, th(2, full));
+        let a = drawer.group(ui, st, out, &set.bar_left, 0, 1, false, th(0, full));
+        let b = drawer.group(ui, st, out, &set.bar_center, 0, 1, false, th(1, full));
+        let c = drawer.group(ui, st, out, &set.bar_right, 0, 1, false, th(2, full));
         a + b + c + mid * ((a > 0 && (b > 0 || c > 0)) as i32 + (b > 0 && c > 0) as i32)
     };
     let over = if at < 3 && nat > 0 { need(nat) - (h - pad_t - pad_b) } else { 0 };
     let th_now = if over > 0 { vtasks_h(st, out, nat - over) } else { nat };
-    let top_end = col(ui, st, out, &mut set.bar_left.iter(), pad_t, 1, true, th(0, th_now));
-    let bot_start = col(ui, st, out, &mut set.bar_right.iter().rev(), h - pad_b, -1, true, th(2, th_now));
+    let top_end = drawer.group(ui, st, out, &set.bar_left, pad_t, 1, true, th(0, th_now));
+    let bot_start = drawer.group(ui, st, out, &set.bar_right, h - pad_b, -1, true, th(2, th_now));
     let y0 = if top_end > pad_t { top_end + mid } else { top_end };
     let y1 = if bot_start < h - pad_b { bot_start - mid } else { bot_start };
     let cth = th(1, th_now);
-    let gh = col(ui, st, out, &mut set.bar_center.iter(), 0, 1, false, cth);
+    let gh = drawer.group(ui, st, out, &set.bar_center, 0, 1, false, cth);
     let cy = if set.bar_center_align == "after-left" { y0 } else { (h / 2 - gh / 2).clamp(y0, (y1 - gh).max(y0)) };
     ui.cv.push_clip(R::new(0, y0, H, (y1 - y0).max(0)));
-    col(ui, st, out, &mut set.bar_center.iter(), cy, 1, true, cth);
+    drawer.group(ui, st, out, &set.bar_center, cy, 1, true, cth);
     ui.cv.pop_clip();
 }
 
@@ -753,6 +773,7 @@ fn vmodule(ui: &mut Ui, st: &State, out: &str, m: &str, y: i32, measure: bool) -
         }
     };
     match m {
+        "drawer" => drawer::HANDLE, // painted once by Frame::group at the fold
         "launcher" => {
             if !measure {
                 let r = R::new(x0, y, W, 26);
@@ -933,8 +954,9 @@ fn vmodule(ui: &mut Ui, st: &State, out: &str, m: &str, y: i32, measure: bool) -
             let a = &st.audio;
             let s = if a.muted { "—".to_string() } else { format!("{}", (a.volume * 100.0).round()) };
             let hov = !measure && ui.hover(R::new(x0, y - 2, W, 34));
-            let ic = if a.muted { t.text_faint } else if hov { t.text_hi } else { t.text };
-            vstack(ui, st, y, if a.muted { "mute" } else { "speaker" }, ic, &s, if a.muted { t.text_faint } else { t.text }, Act::Popup("sound"), measure)
+            let warning = crate::ui::volume_warning(a.volume, a.muted, &t);
+            let ic = warning.unwrap_or(if a.muted { t.text_faint } else if hov { t.text_hi } else { t.text });
+            vstack(ui, st, y, if a.muted { "mute" } else { "speaker" }, ic, &s, warning.unwrap_or(if a.muted { t.text_faint } else { t.text }), Act::Popup("sound"), measure)
         }
         "media" => {
             let me = &st.media;
@@ -959,9 +981,13 @@ fn vmodule(ui: &mut Ui, st: &State, out: &str, m: &str, y: i32, measure: bool) -
         }
         "clock" => {
             let tm = local_now();
-            let mut parts = vec![format!("{:02}", tm.hour), format!("{:02}", tm.min)];
+            let (hour, period) = clock_hour(tm.hour, st.set.clock_twelve_hour);
+            let mut parts = vec![hour, format!("{:02}", tm.min)];
             if st.set.clock_seconds {
                 parts.push(format!("{:02}", tm.sec));
+            }
+            if !period.is_empty() {
+                parts.push(period.to_owned());
             }
             let lines = parts.len() as i32;
             let date = st.set.clock_date;
@@ -1325,6 +1351,14 @@ pub fn shown_on(list: &[String], present: &[String], out: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clock_hours() {
+        for (hour, label, period) in [(0, "12", "AM"), (1, "1", "AM"), (11, "11", "AM"), (12, "12", "PM"), (13, "1", "PM"), (23, "11", "PM")] {
+            assert_eq!(super::clock_hour(hour, true), (label.to_owned(), period));
+            assert_eq!(super::clock_hour(hour, false), (format!("{hour:02}"), ""));
+        }
+    }
+
     #[test]
     fn shapes() {
         let mut s = crate::config::Settings::default();

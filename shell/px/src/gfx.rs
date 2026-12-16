@@ -740,8 +740,12 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// иконка 7×7 из битмапа клетками cell (в сглаженных стилях — со скруглением)
+    /// иконка 7×7 из битмапа клетками cell (в сглаженных стилях — со скруглением;
+    /// при выбранном внешнем наборе ui_icons — из него, с откатом на icon7)
     pub fn icon(&mut self, name: &str, x: i32, y: i32, cell: i32, c: C) {
+        if crate::ui_icons::draw(self, name, x, y, cell, c) {
+            return;
+        }
         if self.style.smooth {
             return self.icon_smooth(name, x, y, cell, c);
         }

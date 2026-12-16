@@ -33,10 +33,29 @@ impl App {
                 if full_list {
                     self.session_restore();
                 }
-                // «стол» при входе: окна пришли — делаем их плавающими
-                if !had_windows && !self.st.niri.wins.is_empty() && self.st.niri.stacking {
-                    let on = self.st.niri.stacking;
-                    self.st.niri.set_stacking(on);
+                // «стол» при входе/перезапуске: неразвёрнутые плиточные окна разворачиваем (уже развёрнутые не трогаем)
+                // WindowOpenedOrChanged already placed its new window in Niri::handle.
+                // Running the startup path too would toggle the first window twice.
+                if full_list && !had_windows && !self.st.niri.wins.is_empty() && self.st.niri.stacking {
+                    let ids: Vec<u64> = self
+                        .st
+                        .niri
+                        .wins
+                        .iter()
+                        .filter(|w| {
+                            if !self.st.niri.can_stack(w) {
+                                return false;
+                            }
+                            let out = w.ws.and_then(|id| self.st.niri.ws.iter().find(|x| x.id == id)).map(|x| x.output.as_str()).unwrap_or("");
+                            !self.is_maximized(w, out)
+                        })
+                        .map(|w| w.id)
+                        .collect();
+                    for id in ids {
+                        self.st.niri.floated_by_us.push(id);
+                        self.st.niri.act(serde_json::json!({"ToggleWindowFloating": {"id": id}}));
+                        self.st.niri.act(serde_json::json!({"MaximizeWindowToEdges": {"id": id}}));
+                    }
                 }
                 self.game_sync();
                 self.sync_titles();
@@ -171,19 +190,16 @@ impl App {
             Msg::Pam(ok) => self.on_pam(ok),
             Msg::Prof(p) => self.on_prof(p),
             Msg::Clip(lines) => {
-                self.st.launcher.clip_lines = lines;
-                self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
-                if self.st.modal == Some(Modal::Launcher) {
+                if self.st.modal == Some(Modal::Launcher) && self.st.launcher.clip {
+                    self.st.launcher.clip_lines = lines;
+                    self.lrefresh();
                     self.st.launcher.thumbs_start(self.tx.clone());
                 }
-                self.dirty(&SKind::Modal);
             }
             Msg::ClipThumb(k, img) => {
-                if self.st.modal == Some(Modal::Launcher) {
+                if self.st.modal == Some(Modal::Launcher) && self.st.launcher.clip {
                     self.st.launcher.thumbs.insert(k, img);
-                    if self.st.launcher.clip {
-                        self.dirty(&SKind::Modal);
-                    }
+                    self.dirty(&SKind::Modal);
                 }
             }
             Msg::Plugin(id, p) => {
@@ -193,10 +209,9 @@ impl App {
                 }
             }
             Msg::LFiles(q, found) => {
-                self.st.launcher.files = (q, found);
-                if self.st.modal == Some(Modal::Launcher) {
-                    self.st.launcher.refresh(&self.st.apps, &self.st.niri.wins);
-                    self.dirty(&SKind::Modal);
+                if self.st.modal == Some(Modal::Launcher) && !self.st.launcher.clip && self.st.launcher.file_query().as_deref() == Some(q.as_str()) {
+                    self.st.launcher.files = (q, found);
+                    self.lrefresh();
                 }
             }
             Msg::Wall(n, img, accent) => self.wall_ready(n, img, accent),

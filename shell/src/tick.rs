@@ -10,7 +10,7 @@ impl App {
     // ── тик: часы, датчики, файл настроек ───────────────────────────────────
     pub(crate) fn tick_interval(&self) -> Duration {
         let fast = !self.st.notifs.popups.is_empty() || self.st.osd.is_some() || self.st.field_focus.is_some() || self.st.locked || self.st.modal == Some(Modal::Launcher);
-        let fast = fast || self.st.upd.busy.is_some() || self.st.dock_leave.is_some() || !self.st.dock_bounce.is_empty();
+        let fast = fast || self.st.upd.busy.is_some() || self.st.dock_leave.is_some() || !self.st.dock_bounce.is_empty() || self.st.max_title.as_ref().is_some_and(|m| m.leave.is_some() || m.hover_at.is_some());
         let ms = if fast { 100 } else { 1000 };
         // текст песни с метками: следующий тик — к смене строки, а не через секунду
         let next = self.lyrics_live().then(|| self.st.lyrics.next_in(self.st.media.now_pos())).flatten().map(|s| (s * 1000.0) as u64 + 20);
@@ -39,6 +39,7 @@ impl App {
 
     pub(crate) fn tick(&mut self) {
         reap_inherited();
+        self.check_launcher_keyboard();
         let now = Instant::now();
         // старт позади (конфиги, темы значков, шрифты, все модули) или окно закрыто полминуты
         // назад: их код больше не исполняется — из памяти; нужное вернётся из кеша страниц
@@ -142,6 +143,7 @@ impl App {
             self.sync_notifs();
         }
         self.dock_tick();
+        self.max_title_tick();
         self.disp_tick();
         if let Some((_, t)) = self.st.osd {
             if t.elapsed() > Duration::from_millis(1500) {

@@ -112,14 +112,20 @@ fn vslider(ui: &mut Ui, r: R, icon: &str, v: f32, off: bool, act: Act, page: &'s
     let track = R::new(r.x + 12, r.y + 10, r.w - 24, r.h - 62);
     let cells = 12;
     let ch = (track.h - (cells - 1) * 2) / cells;
-    let on = if off { 0 } else { (v.clamp(0.0, 1.0) * cells as f32).round() as i32 };
+    let (fraction, warning) = if act == Act::CtlVol {
+        (crate::audio::output_fraction(v as f64), crate::ui::volume_warning(v as f64, off, &t))
+    } else {
+        (v.clamp(0.0, 1.0), None)
+    };
+    let fill = warning.unwrap_or(t.red);
+    let on = if off { 0 } else { (fraction * cells as f32).round() as i32 };
     for i in 0..cells {
         let y = track.y + track.h - (i + 1) * ch - i * 2;
-        ui.cv.fill(R::new(track.x, y, track.w, ch), if i < on { t.red } else { t.surface_hi.lerp(t.border, 0.45) });
+        ui.cv.fill(R::new(track.x, y, track.w, ch), if i < on { fill } else { t.surface_hi.lerp(t.border, 0.45) });
     }
-    ui.cv.icon(icon, r.x + r.w / 2 - 7, r.bottom() - 46, 2, if off { t.text_faint } else { t.red });
+    ui.cv.icon(icon, r.x + r.w / 2 - 7, r.bottom() - 46, 2, if off { t.text_faint } else { fill });
     let pct = if off { "—".to_string() } else { format!("{}%", (v * 100.0).round()) };
-    ui.text_center(PX, R::new(r.x, r.bottom() - 26, r.w, 20), &pct, if off { t.text_faint } else { t.text });
+    ui.text_center(PX, R::new(r.x, r.bottom() - 26, r.w, 20), &pct, warning.unwrap_or(if off { t.text_faint } else { t.text }));
     // без звука ползунок тянуть можно; без подсветки (Act::Block) — нечего
     if act != Act::Block {
         ui.zone(R::new(r.x, track.y - 4, r.w, track.h + 8), act, Cur::Pointer);
@@ -321,8 +327,8 @@ impl App {
     pub fn control_drag(&mut self, act: &Act, frac: f32) {
         match act {
             Act::CtlVol => {
-                self.st.audio.volume = frac as f64;
-                crate::audio::set_volume(frac as f64);
+                self.st.audio.volume = crate::audio::slider_volume(frac);
+                crate::audio::set_volume(self.st.audio.volume);
             }
             Act::CtlBright if self.st.bright.is_some() => {
                 self.st.bright = Some(frac.max(0.01));

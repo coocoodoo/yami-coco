@@ -72,6 +72,9 @@ pub enum SKind {
     Osd,
     Widget(u32),
     Title(u64),
+    /// автоскрытый заголовок развёрнутого окна и его полоска-ловец у верхнего края (titles.rs)
+    MaxTitle(u64),
+    MaxTitleEdge(u64),
     /// ручка размера в правом нижнем углу плавающего окна (titles.rs)
     Grip(u64),
     EditBar,
@@ -82,6 +85,8 @@ pub enum SKind {
     CurtainBadge,
     Dock,
     DockEdge,
+    /// плавающая иконка программы при перетаскивании из лаунчера в док
+    DragGhost,
 }
 
 pub struct Surf {
@@ -245,6 +250,7 @@ pub struct State {
     pub popup: Option<Popup>,
     pub menu: Option<menu::MenuState>,
     pub bar_hidden: bool,
+    pub bar_slide: Option<crate::bar::Slide>,
     pub launcher: launcher::LState,
     pub power_cur: usize,
     pub stab: &'static str,
@@ -325,6 +331,9 @@ pub struct State {
     pub lock_status: String,
     pub lock_fails: u32,
     pub lock_shake: Option<Instant>,
+    pub lock_osk: bool,
+    pub lock_osk_shift: bool,
+    pub lock_osk_layer: u8,
     pub cal_month: i32,
     pub blink: bool,
     pub wall: Option<std::rc::Rc<crate::gfx::Img>>,
@@ -334,6 +343,7 @@ pub struct State {
     pub started: Instant,
     pub rss: f32,
     pub titles: HashMap<u64, crate::titles::TitleGeo>,
+    pub max_title: Option<crate::titles::MaxTitleState>,
     pub wall_field: Field,
     pub keys: crate::keys::KeysUi,
     pub game: crate::games::GameMode,
@@ -378,6 +388,10 @@ pub struct State {
     pub dock_bounce: Vec<(String, Instant)>,
     /// наведение в доке для анимации: (сейчас, до этого, когда сменилось)
     pub dock_hov: std::cell::Cell<(Option<usize>, Option<usize>, Instant)>,
+    /// перетаскивание программы из лаунчера в док (launcher.rs, dock.rs)
+    pub launcher_drag: Option<crate::launcher::AppDrag>,
+    /// плавное раздвижение слота в доке при наведении перетаскиваемой программы
+    pub dock_drop_anim: std::cell::Cell<(Option<usize>, f32, Instant)>,
     pub trash_full: bool,
     pub upd: crate::update::Upd,
     /// выбор обоев: папка, клетки, миниатюры видимых строк
@@ -435,6 +449,9 @@ pub struct App {
     pub(crate) idle_notes: Vec<ext_idle_notification_v1::ExtIdleNotificationV1>,
     pub(crate) idle_cfg: (u32, u32),
     pub(crate) pointer: Option<wl_pointer::WlPointer>,
+    pub(crate) touch: Option<wayland_client::protocol::wl_touch::WlTouch>,
+    pub(crate) touch_pt: Option<crate::wayland::TouchPoint>,
+    pub(crate) launcher_osk: Option<std::process::Child>,
     pub(crate) keyboard: Option<wl_keyboard::WlKeyboard>,
     pub(crate) enter_serial: u32,
     pub surfs: HashMap<u32, Surf>,
@@ -442,6 +459,7 @@ pub struct App {
     /// курсор: (поверхность, x, y); для экрана блокировки sid = u32::MAX - n
     pub ptr: Option<(u32, f64, f64)>,
     pub press: Option<Press>,
+    pub(crate) volume_wheel: crate::input::VolumeWheel,
     pub(crate) last_click: Option<(Act, Instant)>,
     pub kb_surf: Option<u32>,
     pub mods: Modifiers,
@@ -501,6 +519,7 @@ impl State {
             popup: None,
             menu: None,
             bar_hidden: false,
+            bar_slide: None,
             launcher: launcher::LState::default(),
             power_cur: 0,
             stab: "color",
@@ -560,6 +579,9 @@ impl State {
             lock_status: String::new(),
             lock_fails: 0,
             lock_shake: None,
+            lock_osk: false,
+            lock_osk_shift: false,
+            lock_osk_layer: 0,
             cal_month: 0,
             blink: true,
             wall: None,
@@ -568,6 +590,7 @@ impl State {
             started: Instant::now(),
             rss: 0.0,
             titles: HashMap::new(),
+            max_title: None,
             wall_field: Field::default(),
             keys: Default::default(),
             game: Default::default(),
@@ -597,6 +620,8 @@ impl State {
             dock_leave: None,
             dock_bounce: vec![],
             dock_hov: std::cell::Cell::new((None, None, Instant::now())),
+            launcher_drag: None,
+            dock_drop_anim: std::cell::Cell::new((None, 0.0, Instant::now())),
             trash_full: false,
             upd: crate::update::Upd::load(),
             walls: Default::default(),
@@ -699,12 +724,16 @@ pub fn run() {
         idle_notes: vec![],
         idle_cfg: (0, 0),
         pointer: None,
+        touch: None,
+        touch_pt: None,
+        launcher_osk: None,
         keyboard: None,
         enter_serial: 0,
         surfs: HashMap::new(),
         next_id: 1,
         ptr: None,
         press: None,
+        volume_wheel: Default::default(),
         last_click: None,
         kb_surf: None,
         mods: Modifiers::default(),
@@ -969,6 +998,7 @@ impl App {
             self.mdrag = None;
             self.tdrag = None;
             self.st.seek = None;
+            self.launcher_drag_cancel();
         }
     }
     /// закрыть с анимацией (или сразу, если анимации выключены)
@@ -1037,6 +1067,7 @@ impl App {
         self.sync_bar();
         self.sync_widgets();
         self.sync_dock();
+        self.sync_titles();
         self.sync_lock_surfs();
     }
 

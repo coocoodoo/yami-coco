@@ -23,7 +23,7 @@ const FORMAT: &str = "yami-bundle";
 /// ключи вида (camelCase, как в yami-shell.json)
 fn is_look(k: &str) -> bool {
     const EXACT: &[&str] = &[
-        "accent", "palette", "tint", "light", "glass", "lift", "inner", "dim", "blurShell", "blurTerm", "animations", "animSpeed", "animClose", "reveal", "revealGrain", "scanlines", "iconTheme", "iconPixel", "iconTint", "cursor", "cursorSize",
+        "accent", "palette", "tint", "light", "glass", "lift", "inner", "dim", "blurShell", "blurTerm", "animations", "animSpeed", "animClose", "reveal", "revealGrain", "scanlines", "iconTheme", "uiIcons", "iconPixel", "iconTint", "cursor", "cursorSize",
         "preset", "corners", "radius", "shadow", "colors", "anims", "themeGtk4", "kittyPixel",
         "curtainStyle", "curtainCell", "cpuStyle", "tempStyle", "trayMode", "clockDate", "clockSeconds", "taskWidth", "widgets", "widgetContrast", "titlebars", "fetchFull", "winGap", "winLeft", "winRight", "winTop", "winBottom", "winBorder", "winRadius",
         "mediaViz", "mediaView", "workspaces",

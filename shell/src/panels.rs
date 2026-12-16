@@ -5,13 +5,81 @@ use crate::app::*;
 use crate::gfx::R;
 use crate::icons::{self};
 use crate::{launcher, menu, net, popups};
+use std::process::{Command, Stdio};
 
 use smithay_client_toolkit::shell::{
     wlr_layer::{Anchor, KeyboardInteractivity, Layer},
     WaylandSurface,
 };
 
+// The launcher surface includes the 12px animation margin, frame, header and footer.
+fn launcher_layout(available: i32) -> (i32, usize) {
+    let full = launcher::SIZE.1 + 12;
+    // wvkbd can draw slightly beyond its exclusive zone on Niri.
+    let height = if available >= full { full } else { (available - 26).max(138 + launcher::ROW) };
+    (height, ((height - 138) / launcher::ROW) as usize)
+}
+
 impl App {
+    pub(crate) fn fit_launcher(&mut self, available: i32) {
+        if self.st.modal != Some(Modal::Launcher) {
+            return;
+        }
+        let Some((&sid, s)) = self.surfs.iter().find(|(_, s)| s.kind == SKind::Modal && !s.closing) else { return };
+        let (ow, _) = self.output_size(&s.output);
+        let (h, rows) = launcher_layout(available);
+        let compact = h < launcher::SIZE.1 + 12;
+        if h == s.h && self.modal_at.is_some() == compact {
+            return;
+        }
+        let w = launcher::SIZE.0;
+        self.st.launcher.visible_rows = rows;
+        self.st.launcher.keep_visible();
+        self.modal_at = compact.then_some((sid, ((ow - w) / 2, 0)));
+        s.layer.set_anchor(if compact { Anchor::TOP } else { Anchor::empty() });
+        s.layer.set_size(w as u32, h as u32);
+        s.layer.commit();
+        self.mark(sid);
+    }
+
+    fn close_launcher_keyboard(&mut self) {
+        // Only terminate the child we opened here. F10 may own a different keyboard.
+        if let Some(mut child) = self.launcher_osk.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub(crate) fn check_launcher_keyboard(&mut self) {
+        if self.launcher_osk.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) {
+            self.launcher_osk = None;
+        }
+    }
+
+    pub(crate) fn launcher_keyboard_toggle(&mut self) {
+        if self.st.locked || self.st.modal != Some(Modal::Launcher) {
+            return;
+        }
+        if self.launcher_osk.is_some() {
+            self.close_launcher_keyboard();
+        } else {
+            let uid = unsafe { libc::getuid() }.to_string();
+            if Command::new("pgrep").args(["-u", &uid, "-x", "wvkbd-mobintl"]).stdout(Stdio::null()).status().is_ok_and(|s| s.success()) {
+                Self::spawn(&["/usr/local/bin/rgcube-osk-toggle".into(), "--hide".into()]);
+                return;
+            }
+            // Match the Cube's hardware toggle. Retain the child handle for cleanup on close.
+            match Command::new("/usr/bin/wvkbd-mobintl")
+                .args(["-H", "260", "-L", "260", "-R", "6", "--bg", "141416", "--fg", "242428", "--fg-sp", "1b1b1f",
+                    "--press", "3c3c44", "--press-sp", "3c3c44", "--text", "e8e8ec", "--text-sp", "79c0ff", "--fn", "Sans 15"])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+            {
+                Ok(child) => self.launcher_osk = Some(child),
+                Err(e) => eprintln!("wvkbd-mobintl: {e}"),
+            }
+        }
+    }
+
     // ── модальные панели: лаунчер, питание, настройки ───────────────────────
     /// лаунчер с уже набранным запросом (`msg launcher ТЕКСТ`: `?тема`, `/отчёт`, `>htop`); открытый
     /// не закрывается, запрос в нём заменяется
@@ -34,9 +102,13 @@ impl App {
         let same = self.st.modal == Some(m) && (m != Modal::Launcher || self.st.launcher.clip == clip);
         if self.st.modal.is_some() && !same && m == Modal::Launcher && self.st.modal == Some(Modal::Launcher) {
             // переключение программы ↔ буфер без закрытия
+            self.invalidate_launcher_rows();
             self.st.launcher.set_mode(clip, &self.st.apps, &self.st.niri.wins);
             if clip {
+                self.st.launcher.fgen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 launcher::load_clip(self.tx.clone());
+            } else if self.st.launcher.file_query().is_some() {
+                self.launcher_typed();
             }
             self.dirty(&SKind::Modal);
             return;
@@ -62,6 +134,7 @@ impl App {
         match m {
             Modal::Launcher => {
                 self.st.apps = icons::load_apps();
+                self.st.launcher.visible_rows = launcher::ROWS;
                 self.st.launcher.open(clip, &self.st.apps, &self.st.niri.wins);
                 if clip {
                     launcher::load_clip(self.tx.clone());
@@ -79,7 +152,10 @@ impl App {
                 }
             }
         }
-        self.mk(SKind::Dim, &out, Layer::Overlay, "yami-dim", Anchor::all(), (0, 0), (0, 0, 0, 0), -1, KeyboardInteractivity::None);
+        // wvkbd uses the Top layer below Overlay. Respect its exclusive area so
+        // the dim surface cannot steal key presses, including keyboards opened by F10.
+        let dim_zone = if m == Modal::Launcher && launcher::has_osk() { 0 } else { -1 };
+        self.mk(SKind::Dim, &out, Layer::Overlay, "yami-dim", Anchor::all(), (0, 0), (0, 0, 0, 0), dim_zone, KeyboardInteractivity::None);
         self.mk(SKind::Modal, &out, Layer::Overlay, match m {
             Modal::Launcher => "yami-launcher",
             Modal::Power => "yami-power",
@@ -141,7 +217,14 @@ impl App {
             self.welcome_park();
         }
         if self.st.modal == Some(Modal::Launcher) {
+            self.invalidate_launcher_rows();
+            self.close_launcher_keyboard();
             self.st.launcher.thumbs_free();
+            self.st.launcher.clip_lines.clear();
+            self.st.launcher.items.clear();
+            self.st.launcher.files = Default::default();
+            self.st.launcher.field.clear();
+            self.launcher_drag_cancel();
         }
         if self.st.modal == Some(Modal::Reply) {
             self.st.reply.field.wipe();
@@ -287,5 +370,18 @@ impl App {
                 self.close_kind(&SKind::Catcher);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cube_launcher_fits_above_keyboard() {
+        assert_eq!(launcher_layout(688), (launcher::SIZE.1 + 12, launcher::ROWS));
+        assert_eq!(launcher_layout(442), (416, 9));
+        assert_eq!(launcher_layout(800).1, launcher::ROWS);
+        assert_eq!(launcher_layout(100).1, 1);
     }
 }

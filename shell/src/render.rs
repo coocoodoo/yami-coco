@@ -19,7 +19,7 @@ impl App {
         }
         // окно на весь экран (игра): что под ним, не рисуем — останется грязным до выхода из него
         let covered = if self.st.game.fullscreen { Some(self.focus_out()) } else { None };
-        let under = |s: &Surf| covered.as_deref() == Some(s.output.as_str()) && matches!(s.kind, SKind::Bar | SKind::Widget(_) | SKind::Dock | SKind::Wall | SKind::Title(_) | SKind::Grip(_));
+        let under = |s: &Surf| covered.as_deref() == Some(s.output.as_str()) && matches!(s.kind, SKind::Bar | SKind::Widget(_) | SKind::Dock | SKind::Wall | SKind::Title(_) | SKind::MaxTitle(_) | SKind::MaxTitleEdge(_) | SKind::Grip(_));
         // всплывашка перерисовывается — значит, её данные поменялись, и размер (строки сетей, устройств,
         // программ трея, время трека) мог тоже; resize_popup ничего не делает, если он тот же
         if self.surfs.values().any(|s| s.kind == SKind::Popup && s.dirty && !s.closing) {
@@ -107,6 +107,15 @@ impl App {
         };
         let ptr = self.ptr.filter(|p| p.0 == id).map(|p| (p.1, p.2));
         let down = self.press.as_ref().map(|p| p.sid == id && p.button == 0x110).unwrap_or(false);
+        let mut max_slide: Option<(i32, f32, bool, bool, bool)> = None;
+        if let SKind::MaxTitle(win) = s.kind {
+            if let Some(mt) = self.st.max_title.as_mut().filter(|m| m.win == win) {
+                let (oy, opacity, moving, hidden) = mt.step(Instant::now(), self.st.set.anim(), self.st.set.anim_speed);
+                max_slide = Some((oy, opacity, moving, hidden, mt.want));
+            } else {
+                max_slide = Some((-TITLE_H, 0.0, false, true, false));
+            }
+        }
         let mut done_closing = false;
         let blur: Vec<R>;
         {
@@ -153,8 +162,10 @@ impl App {
                 SKind::Wall => crate::wall::draw(&mut ui, st, w, h),
                 SKind::Bar => crate::bar::draw(&mut ui, st, &s.output, w, h),
                 SKind::Dim => {
-                    // затемнение цветом фона темы, а не чёрным: стол остаётся виден
-                    let a = if matches!(st.modal, Some(crate::app::Modal::Settings | crate::app::Modal::Walls)) { st.set.dim * 0.7 } else { st.set.dim };
+                    // затемнение цветом фона темы, а не чёрным: стол остаётся виден;
+                    // при перетаскивании программы в док приглушаем фон, чтобы док был хорошо виден
+                    let base = if matches!(st.modal, Some(crate::app::Modal::Settings | crate::app::Modal::Walls)) { st.set.dim * 0.7 } else { st.set.dim };
+                    let a = if st.launcher_drag.is_some() { base * 0.35 } else { base };
                     ui.cv.opacity = 1.0;
                     ui.cv.oy = 0;
                     ui.cv.clear(st.t.bg.alpha(a * k));
@@ -174,16 +185,28 @@ impl App {
                 SKind::Osd => crate::notif::draw_osd(&mut ui, st, w, h),
                 SKind::Widget(wid) => crate::widgets::draw(&mut ui, st, *wid, w, h),
                 SKind::Title(win) => crate::titles::draw(&mut ui, st, *win, w, h),
+                SKind::MaxTitle(win) => {
+                    if let Some((oy, opacity, moving, _, _)) = max_slide {
+                        ui.cv.oy = oy;
+                        ui.cv.opacity = opacity;
+                        if moving {
+                            ui.anim = true;
+                        }
+                    }
+                    crate::titles::draw(&mut ui, st, *win, w, h);
+                }
+                SKind::MaxTitleEdge(_) => {}
                 SKind::Grip(win) => crate::titles::draw_grip(&mut ui, st, *win, w, h),
                 SKind::EditBar => crate::widgets::draw_editbar(&mut ui, st, w, h),
                 SKind::EditGrid => crate::widgets::draw_grid(&mut ui, st, w, h),
                 SKind::Dock => crate::dock::draw(&mut ui, st, w, h),
                 SKind::DockEdge => {}
+                SKind::DragGhost => crate::launcher::draw_ghost(&mut ui, st, w, h),
                 SKind::Curtain => crate::curtain::draw(&mut ui, st, &s.output, w, h),
                 SKind::CurtainBadge => crate::curtain::draw_badge(&mut ui, w, h),
             }
             // развёртка — только панели: не обои, не оверлей скриншота, не шторка
-            if st.set.scanlines && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Wall | SKind::EditGrid | SKind::Curtain | SKind::CurtainBadge | SKind::DockEdge | SKind::Title(_) | SKind::Grip(_)) {
+            if st.set.scanlines && !matches!(s.kind, SKind::Dim | SKind::Catcher | SKind::Wall | SKind::EditGrid | SKind::Curtain | SKind::CurtainBadge | SKind::DockEdge | SKind::DragGhost | SKind::Title(_) | SKind::MaxTitle(_) | SKind::MaxTitleEdge(_) | SKind::Grip(_)) {
                 ui.cv.scanlines(if st.t.light { 0.06 } else { 0.22 });
             }
             if k < 1.0 && !matches!(s.kind, SKind::Dim | SKind::Catcher) {
@@ -196,15 +219,24 @@ impl App {
                 vec![]
             } else if let SKind::Title(_) = s.kind {
                 s.input.clone().unwrap_or_else(|| vec![R::new(0, 0, s.w, s.h)])
+            } else if let SKind::MaxTitle(_) = s.kind {
+                let vis_h = max_slide.map(|(oy, ..)| (TITLE_H + oy).clamp(0, TITLE_H)).unwrap_or(0);
+                if vis_h > 0 { vec![R::new(0, 0, s.w, vis_h)] } else { vec![] }
             } else {
                 std::mem::take(&mut ui.cv.blur)
             };
             s.zones = std::mem::take(&mut ui.zones);
             s.anim = ui.anim;
         }
+        let max_hide_done = max_slide.is_some_and(|(_, _, _, hidden, _)| hidden);
+        if let Some((oy, _, _, _, want)) = max_slide {
+            let vis_h = (TITLE_H + oy).clamp(0, TITLE_H);
+            let ih = if want { vis_h.max(crate::titles::MAX_EDGE_H) } else { vis_h };
+            s.input = Some(if ih > 0 { vec![R::new(0, 0, s.w, ih)] } else { vec![] });
+        }
         // тот же кадр, что уже у композитора (часы без секунд, датчики не сдвинулись): не отдавать —
         // композитору нечего пересобирать. Обои, скриншот и шторка рисуются один раз и так
-        let hash = if s.anim || done_closing || matches!(s.kind, SKind::Wall | SKind::Curtain) { 0 } else { frame_hash(buf, [s.w, s.h, pw, ph]) };
+        let hash = if s.anim || done_closing || max_hide_done || matches!(s.kind, SKind::Wall | SKind::Curtain) { 0 } else { frame_hash(buf, [s.w, s.h, pw, ph]) };
         if hash != 0 && hash == s.drawn && s.input == s.input_set && blur == s.blur_set {
             drop(buffer);
             self.scratch = if scratch.capacity() > 1 << 20 { Vec::new() } else { scratch };
@@ -256,6 +288,13 @@ impl App {
             drop(buffer);
             self.surfs.insert(id, s);
             self.destroy(id);
+            return;
+        }
+        if max_hide_done {
+            drop(buffer);
+            self.surfs.insert(id, s);
+            self.destroy(id);
+            self.sync_max_title(&[]);
             return;
         }
         let wants_frame = s.anim || matches!(s.kind, SKind::Wall | SKind::Curtain);
