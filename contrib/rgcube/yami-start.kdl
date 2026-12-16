@@ -1,0 +1,4 @@
+// Both keyd's Windows-key tap and the RG Cube's Start button emit KEY_PROG1.
+binds {
+    XF86Launch1 repeat=false hotkey-overlay-title="Apps menu" { spawn "yami-shell" "msg" "launcher"; }
+}

@@ -1,0 +1,142 @@
+--- a/rgcube-mouse.c
++++ b/rgcube-mouse.c
+@@ -8,6 +8,7 @@
+  *   - Steam's Big Picture window is shown (checked by /usr/local/libexec/rgcube-bigpicture).
+  * Hold SELECT + START for 1 s to flip it by hand (1 buzz = mouse on, 2 buzzes = off). A manual choice
+  * holds until a game opens/closes the pad or Big Picture opens/closes.
++ * Tap START on its own on the desktop to send KEY_PROG1 (Yami launcher).
+  * The pad is never grabbed, so games always see it.
+  *
+  * Engineering notes (eliminates pulsing/judder):
+@@ -126,6 +127,7 @@
+ static char js_nodes[MAXJS][64];
+ static int n_js;
+ static atomic_int g_auto_on = 1;
++static atomic_int g_start_allowed = 0;
+ static atomic_int g_auto_gen = 0;
+
+ static void list_joysticks(void) {
+@@ -136,6 +138,16 @@
+     while ((de = readdir(d)) && n_js < MAXJS - 1) {
+         if (strncmp(de->d_name, "event", 5)) continue;
+         char p[320];
++        /* keyd's virtual pointer can also expose a js node. The compositor
++         * always holds it open, which would otherwise look like a game. */
++        snprintf(p, sizeof(p), "/sys/class/input/%.255s/device/name", de->d_name);
++        FILE *name_file = fopen(p, "r");
++        if (name_file) {
++            char name[128] = "";
++            if (fgets(name, sizeof(name), name_file)) name[strcspn(name, "\n")] = 0;
++            fclose(name_file);
++            if (!strcmp(name, "keyd virtual pointer")) continue;
++        }
+         snprintf(p, sizeof(p), "/sys/class/input/%.255s/device", de->d_name);
+         DIR *dd = opendir(p);
+         if (!dd) continue;
+@@ -158,7 +170,9 @@
+     return 0;
+ }
+
+-static int game_holds_pad(char *who, size_t wlen, int *steam_running) {
++static int game_holds_pad(char *who, size_t wlen, int *steam_running, int *desktop_client) {
++    const char *client = getenv("RGCUBE_DESKTOP_CLIENT");
++    *desktop_client = 0;
+     pid_t self = getpid();
+     int found = 0;
+     *steam_running = 0;
+@@ -190,7 +204,8 @@
+         int is_steam_client = !strcmp(comm, "steam") || !strcmp(comm, "steamwebhelper") ||
+                               !strcmp(base, "steam") || !strcmp(base, "steamwebhelper");
+         if (is_steam_client) *steam_running = 1;
+-        if (found || is_steam_client) continue;
++        /* keyd can retain a read-only handle to ignored pads. It isn't a game. */
++        if (found || is_steam_client || !strcmp(comm, "keyd.rvaiya") || !strcmp(comm, "keyd")) continue;
+         snprintf(p, sizeof(p), "/proc/%d/fd", pid);
+         DIR *fd = opendir(p);
+         if (!fd) continue;
+@@ -202,6 +217,12 @@
+             if (n <= 0) continue;
+             t[n] = 0;
+             if (!strncmp(t, "/dev/input/", 11) && is_js_node(t)) {
++                /* Keep mouse auto-off for a desktop pad client, but let Start work.
++                 * Continue checking other processes in case a game also owns the pad. */
++                if (client && *client && !strcmp(comm, client)) {
++                    *desktop_client = 1;
++                    break;
++                }
+                 snprintf(who, wlen, "%s[%d] %s", comm, pid, t);
+                 found = 1;
+                 break;
+@@ -240,15 +261,17 @@
+         if ((recheck && t >= last_check + 0.25) || t >= next_check) {
+             char who[96] = "";
+             int steam = 0;
+-            int game = game_holds_pad(who, sizeof(who), &steam);
++            int desktop_client = 0;
++            int game = game_holds_pad(who, sizeof(who), &steam, &desktop_client);
+             int bp = (!game && steam) ? bigpicture_shown() : 0;
+-            int a = !(game || bp);
++            atomic_store(&g_start_allowed, !(game || bp));
++            int a = !(game || bp || desktop_client);
+             if (a != auto_on) {
+                 auto_on = a;
+                 atomic_store(&g_auto_on, a);
+                 atomic_fetch_add(&g_auto_gen, 1);
+                 fprintf(stderr, "auto: mouse %s (%s)\n", a ? "ON" : "OFF",
+-                        game ? who : bp ? "Steam Big Picture" : "desktop");
++                        game ? who : bp ? "Steam Big Picture" : desktop_client ? "desktop pad client" : "desktop");
+             }
+             recheck = 0;
+             last_check = now_s();
+@@ -311,6 +334,25 @@
+     timerfd_settime(tfd, 0, &its, NULL);
+ }
+
++/* Fire on release so Select + Start works in either order. */
++static int start_tap(double *since, int code, int value, int select_down, int allowed, double now) {
++    if (code == BTN_START && value == 0) {
++        int fire = *since >= 0.0 && now - *since <= 0.55 && !select_down && allowed;
++        *since = -1.0;
++        return fire;
++    }
++    if (value == 1)
++        *since = code == BTN_START && !select_down && allowed ? now : -1.0;
++    return 0;
++}
++
++static void launcher_key(int fd) {
++    emit(fd, EV_KEY, KEY_PROG1, 1);
++    emit(fd, EV_SYN, SYN_REPORT, 0);
++    emit(fd, EV_KEY, KEY_PROG1, 0);
++    emit(fd, EV_SYN, SYN_REPORT, 0);
++}
++
+ int main(void) {
+     setvbuf(stderr, NULL, _IOLBF, 0);
+     int ufd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+@@ -319,6 +361,7 @@
+     ioctl(ufd, UI_SET_EVBIT, EV_KEY);
+     ioctl(ufd, UI_SET_KEYBIT, BTN_LEFT);
+     ioctl(ufd, UI_SET_KEYBIT, BTN_RIGHT);
++    ioctl(ufd, UI_SET_KEYBIT, KEY_PROG1);
+     ioctl(ufd, UI_SET_EVBIT, EV_REL);
+     ioctl(ufd, UI_SET_RELBIT, REL_X);
+     ioctl(ufd, UI_SET_RELBIT, REL_Y);
+@@ -378,7 +421,7 @@
+     int last_auto_gen = atomic_load(&g_auto_gen);
+     int manual = -1, mouse_on = 1;
+     int sel = 0, start = 0, combo_fired = 0;
+-    double combo_t = 0.0, last_f10_t = -1.0;
++    double combo_t = 0.0, last_f10_t = -1.0, start_since = -1.0;
+     int timer_armed = 0;
+     double prev_tick_t = now_s();
+
+@@ -440,6 +483,8 @@
+                         }
+                     }
+                 } else if (ev.type == EV_KEY) {
++                    if (start_tap(&start_since, ev.code, ev.value, sel, atomic_load(&g_start_allowed), now_s()))
++                        launcher_key(ufd);
+                     if (ev.code == BTN_SELECT) sel = ev.value != 0;
+                     else if (ev.code == BTN_START) start = ev.value != 0;
+                     else if (ev.code == BTN_TR && mouse_on) {

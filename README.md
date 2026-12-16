@@ -21,6 +21,7 @@ A pixel-art desktop shell for Wayland, drawn in whole pixels: niri, Hyprland, sw
 
 This fork of [Trendorin/yami](https://github.com/Trendorin/yami) adds touch and on-screen keyboard support, volume controls, custom UI icon packs, and changes to the launcher, dock, and window controls.
 
+- **Apps menu** — Tap the Windows key or the RG Cube’s Start button. See [the optional Niri, keyd and controller setup](contrib/rgcube/README.md).
 - **Settings → Bar → Modules** — Drag **Hide left** just before the clock. Click the arrow to fold away everything to its left in that group. The arrow slides the icons away with a burst of sparks. The clock and anything after it stay visible.
 - **Settings → Bar → Look** — Turn on **12-hour clock** for AM/PM. Seconds and date have separate switches.
 
